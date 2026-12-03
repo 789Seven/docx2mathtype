@@ -11,10 +11,22 @@ Operate on an existing .docx. Do not rebuild the document from Markdown.
 
 1. Word path: Windows + Microsoft Word + MathType 7 (Word add-in providing
    `MTCommand_TeXToggle` / `MTCommand_InsertEqnNum`).
-2. Offline path: Python ≥ 3.12 with `latex2mathml`, `omml-converter` (installed
-   by `pip install -e .`); no Word/MathType needed.
+2. Offline path: Python ≥ 3.12 with `lxml`, `latex2mathml`, `omml-converter`
+   (installed by `pip install -e .`); includes pure-Python OMML↔MathML fallback
+   so no Office/MathType is required. Install `pip install -e ".[examples]"`
+   only when regenerating `examples/`.
 3. No Word window is open before any step that starts Word
    (`Get-Process WINWORD` must be empty).
+
+## Quick unified CLI
+
+```bash
+docx2mt convert in.docx -o out.docx [--chapters] [--offline] [--pdf out.pdf]
+```
+
+`--chapters`, `--renumber-chapter`, and `--strip-numbering` are mutually
+exclusive; `--offline` does not support `--renumber-chapter` or
+`--strip-numbering`. Individual steps are below for fine-grained control.
 
 ## Steps
 
@@ -24,14 +36,16 @@ Operate on an existing .docx. Do not rebuild the document from Markdown.
 python -m docx2mathtype.sanitize_latex stage1.docx --json
 ```
 
-Rewrites `\begin{aligned}...\end{aligned}` to `matrix` (MathType's TeX toggle
-cannot parse `aligned`; alignment is lost but the formula renders), moves
-Chinese `\text{中文}` out of the formula so MathType does not mis-encode CJK
-(`$\text{电压}=\frac{U}{I}$` → `电压 $=\frac{U}{I}$`; display formulas are
-demoted to inline so text and equation stay on one line), normalizes
-full-width `＄`, and replaces `\mid` with `|` (MathType renders `\mid` as a bar
-with an unbalanced trailing space). Report `cjk_out_of_formula` and
-`mid_normalized` in the JSON output.
+Rewrites `aligned` / `split` / `gather` / `align` / `multline` (and `*`
+variants) to `matrix` (alignment is lost but the formula renders), strips
+`\label{...}` / `\nonumber` / `\notag`, moves Chinese `\text{中文}` out of
+the formula in reading order (`cjk_skipped_in_env` skips environments such as
+`cases`; `cjk_only_formula` warns if a display formula becomes plain text),
+normalizes full-width `＄`, replaces `\mid` with `|`, and flags unsupported
+macros (`\ce{}`, `\SI{}`, `\newcommand`, `\def`, `\tag{}`, `alignat`,
+`eqnarray`) in `unsupported_latex`. Report `cjk_out_of_formula`,
+`cjk_skipped_in_env`, `cjk_only_formula`, `mid_normalized`, and
+`unsupported_latex` in the JSON output.
 
 ### 1. Inspect the input
 
@@ -146,6 +160,7 @@ Acceptance:
 - `mathtype_objects > 0` and equals the expected formula count
 - `word_omath == 0` (or `--allow-omath` if the user accepts leftovers)
 - `latex_markers_left == 0`
+- `red_error_objects == 0` (WMF/EMF red error text detection; non-zero fails `ok`)
 - `numbers` consecutive when renumbering (field-based numbers)
 - `text_numbers` consecutive (continuous `1..N` or per-chapter `2-1, 2-2, …`)
 - `cross_references.broken == 0`; broken targets are warnings — refresh fields

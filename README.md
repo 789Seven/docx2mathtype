@@ -91,8 +91,8 @@
 ## 环境
 
 - **Word 路径**：Windows + Microsoft Word + MathType 7（Word 加载项提供 `MTCommand_TeXToggle`）。
-- **离线路径**：Python ≥ 3.12，`latex2mathml`、`omml-converter`（`pip install -e .` 自动安装）。
-- OMML→LaTeX 需要 Office 自带的 `OMML2MML.XSL`（自动查找，可用 `OMML2MML_XSL` 指定）。
+- **离线路径**：Python ≥ 3.12，`lxml`、`latex2mathml`、`omml-converter`（`pip install -e .` 自动安装），内置纯 Python OMML↔MathML 回退，**无需 Office / MathType 即可跨平台运行**；Windows 下存在 Office XSL 时优先使用官方样式表。
+- 生成 `examples/` 示例文档需额外安装 `pip install -e ".[examples]"`（`python-docx`）。
 
 > MathType 为商业软件，本仓库不包含、不分发。
 
@@ -101,6 +101,23 @@
 ```bash
 pip install -e .
 ```
+
+### 一键主命令（推荐）
+
+```powershell
+# 标准 Word + MathType 流程（自动检测 OMML、预处理、补转表格、修编号、校验）
+docx2mt convert in.docx -o out.docx
+
+# 多章编号 (2-1)、(3-1) + 正文引用同步 + 导出 PDF 目检
+docx2mt convert in.docx -o out.docx --chapters --pdf out.pdf
+
+# 无 Word / MathType 的纯 Python 离线流程（Linux / macOS / CI）
+docx2mt convert in.docx -o out.docx --offline --chapters
+```
+
+> 注：`--chapters`、`--renumber-chapter`、`--strip-numbering` 三者互斥；`--offline` 模式不支持 `--renumber-chapter` 和 `--strip-numbering`。
+
+如需分步控制，也可按下方子命令拆解运行（或使用 `docx2mt <subcommand>`）。
 
 ### A. 标准流程（Word + MathType）
 
@@ -216,21 +233,25 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 - `-RenumberChapter 3`：编号变 `(3-1)(3-2)`，行内不编号；
 - `-StripNumbering`：5 个对象、编号字段 0。
 
-## 复杂公式支持
+## 复杂公式兼容矩阵
 
-| 公式类型 | Word 路径 | 离线路径 |
-|---|---|---|
-| 分式、根式、上下标、求和、积分、范数、花体、粗体 | ✅ | ✅ |
-| 矩阵（bmatrix）、分段（cases） | ✅ | ✅ |
-| 多行对齐（aligned） | ⚠️ `sanitize_latex` 转 matrix，对齐丢失 | ⚠️ 同上 |
-| 中文 `\text{}` | ✅ 自动移出公式 | ✅ 正常显示 |
-| `\mid` 条件竖线 | ✅ 归一化为 `|` 间距对称 | ✅ 正常 |
-| 表格内公式 | ⚠️ 跳过，需离线补转 | ✅ |
-| 编号排版 | ✅ 保留/单章/多章/去编号 | ✅ 保留并重建右对齐 tab |
+| 公式类型 | Word 路径 | 离线路径 | 说明 |
+|---|---|---|---|
+| 分式、根式、上下标、求和/积分（含上下限）、括号、范数 | ✅ | ✅ | 离线路径下部分上下限可能落到右侧 |
+| 矩阵（`matrix` / `bmatrix` / `pmatrix` / `vmatrix`）、分段（`cases`）、`array` | ✅ | ✅ | — |
+| 顶饰与叠置（`\hat` / `\bar` / `\vec` / `\dot` / `\ddot`、`\overset` / `\underset` / `\substack`） | ✅ | ✅ | — |
+| 字体命令（`\mathbf` / `\mathcal` / `\mathrm` / `\boldsymbol`） | ✅ | ✅ | — |
+| `\mid` 条件竖线 | ✅ | ✅ | `sanitize_latex` 自动归一化为 `\|` |
+| 多行环境（`aligned` / `split` / `gather` / `align` / `multline`） | ⚠️ | ⚠️ | 自动降级为 `matrix`，对齐语义丢失 |
+| `\label` / `\nonumber` / `\notag` | ⚠️ | ⚠️ | 自动剥离，避免 MathType 报红 |
+| 中文 `\text{}` | ⚠️ | ✅ | 按原文语序移出公式；环境内跳过；整式纯中文显示式触发 `cjk_only_formula` 告警 |
+| 表格内公式 | ⚠️ | ✅ | Word 路径跳过，离线路径自动补转（字号固定 10pt） |
+| 编号排版 | ✅ | ✅ | 保留 / 单章 / 多章 `(2-1)` / 去编号；动态读取版心宽度设置 tab |
+| 扩展包与宏（`\ce{}`、`\SI{}`、`\newcommand`、`\def`、`\tag{}`、`alignat`、`eqnarray`） | ❌ | ❌ | 预检 `unsupported_latex` 拦截；强转入 MathType 会产生红字，由 `validate` 的 `red_error_objects` 检出并置 `ok: false` |
 
 ## 校验与目检
 
-`validate.py` 只看 XML：对象数、OMML 残留、LaTeX 残留、编号连续性，以及交叉引用域。**排版效果必须导出 PDF 目检**：
+`validate.py` 会检查 XML 与 OLE 预览图：对象数、OMML 残留、LaTeX 残留、**WMF/EMF 预览图红字假阳性检测（`red_error_objects`）**、编号连续性，以及交叉引用域。**排版效果仍建议导出 PDF 目检**：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
@@ -238,13 +259,12 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
 python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('out-p1.png')"
 ```
 
-`validate` 输出里的 `cross_references` 会统计：
+`validate` 报告新增字段：
 
-- `word_ref_fields`：Word `REF` 域数量（`fldSimple` + 复杂域 `instrText`）；
-- `resolved` / `broken`：引用目标书签是否存在，`broken_targets` 列出缺失书签；
-- `mathtype_refs` / `gotobutton`：MathType 引用域数量。
+- `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` 缓存预览图中的红色文本绘制记录（MathType 不识别 `\ce{}`、`\SI{}` 等命令时会建出 OLE 对象但内含红字），一旦大于 0 直接判定 `ok: false`，消除假阳性。
+- `cross_references`：统计 `word_ref_fields`、`resolved` / `broken`（`broken_targets`）与 `mathtype_refs` / `gotobutton`；断链给 **warning**，转换后请按 `Ctrl+A → F9` 刷新。
 
-断链只给 **warning**，不阻断转换：转换器不改写域代码，重编号后需要 `Ctrl+A → F9` 刷新，失效的引用再手动重连。
+`sanitize_latex` 报告新增字段：`cjk_skipped_in_env`（环境内中文跳过数）、`cjk_only_formula`（纯中文显示式告警数）、`unsupported_latex`（转换前识别的不支持宏包/命令列表）。
 
 PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存损坏；正常应看到完整公式。重点看公式居中、编号右对齐、分式/上下限是否被压扁、公式字号与正文是否协调。
 
@@ -304,8 +324,10 @@ Word 路径需要 Windows + Word + MathType 7；离线路径不需要，纯 Pyth
 
 ```
 src/docx2mathtype/
-  omml2tex.py           OMML → LaTeX 文本
-  sanitize_latex.py     aligned→matrix、中文移出公式、\mid→|、全角符号
+  cli.py                统一入口 docx2mt（编排整条管线）
+  io_utils.py           docx 原子写回与跨 run span 替换
+  omml2tex.py           OMML → LaTeX 文本（含纯 Python 回退）
+  sanitize_latex.py     多行环境降级、中文移出、\mid→|、不支持语法预检
   convert.ps1           Word COM + MathType：文本公式 → MathType 对象
   offline.py            离线：LaTeX/OMML → MathType OLE（纯 Python）
   fallback_omml.py      转换失败 → Word 原生公式（降级）

@@ -89,8 +89,8 @@ input .docx
 ## Requirements
 
 - **Word path**: Windows + Microsoft Word + MathType 7 (the Word add-in providing `MTCommand_TeXToggle`).
-- **Offline path**: Python ≥ 3.12 with `latex2mathml` and `omml-converter` (installed by `pip install -e .`).
-- OMML → LaTeX uses Microsoft Office's `OMML2MML.XSL` (auto-detected; override with `OMML2MML_XSL`).
+- **Offline path**: Python ≥ 3.12 with `lxml`, `latex2mathml`, and `omml-converter` (installed by `pip install -e .`). Includes a pure-Python OMML↔MathML fallback so it runs cross-platform on Linux, macOS, and CI without Office XSL stylesheets (Office XSL is still used when present on Windows).
+- Optional: `pip install -e ".[examples]"` (`python-docx`) if you want to regenerate demo documents under `examples/`.
 
 > MathType is commercial software. This repository does not include or distribute it.
 
@@ -99,6 +99,23 @@ input .docx
 ```bash
 pip install -e .
 ```
+
+### Unified CLI (recommended)
+
+```powershell
+# Standard Word + MathType pipeline (auto-detects OMML, sanitizes, fills tables, fixes numbering, validates)
+docx2mt convert in.docx -o out.docx
+
+# Multi-chapter numbering (2-1), (3-1) + reference sync + PDF export
+docx2mt convert in.docx -o out.docx --chapters --pdf out.pdf
+
+# Cross-platform pure-Python offline mode (Linux / macOS / CI)
+docx2mt convert in.docx -o out.docx --offline --chapters
+```
+
+> Note: `--chapters`, `--renumber-chapter`, and `--strip-numbering` are mutually exclusive; `--offline` does not support `--renumber-chapter` or `--strip-numbering`.
+
+Individual subcommands remain available for step-by-step control (or via `docx2mt <subcommand>`).
 
 ### A. Standard pipeline (Word + MathType)
 
@@ -206,21 +223,25 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 - `-RenumberChapter 3`: `(3-1)(3-2)`, inline formulas unnumbered;
 - `-StripNumbering`: 5 objects, zero number fields.
 
-## Formula support
+## Formula compatibility matrix
 
-| Formula type | Word path | Offline path |
-|---|---|---|
-| Fractions, roots, scripts, sums, integrals, norms, calligraphic, bold | ✅ | ✅ |
-| Matrices (bmatrix), cases | ✅ | ✅ |
-| Multi-line aligned | ⚠️ `sanitize_latex` converts to matrix, alignment lost | ⚠️ same |
-| Chinese `\text{}` | ✅ moved out of the formula | ✅ renders |
-| `\mid` | ✅ normalized to `|` with symmetric spacing | ✅ |
-| Table cells | ⚠️ skipped, fill with offline path | ✅ |
-| Numbering | ✅ keep / single / multi / strip | ✅ keep + rebuild tab |
+| Formula feature | Word path | Offline path | Notes |
+|---|---|---|---|
+| Fractions, roots, scripts, sums/integrals, brackets, norms | ✅ | ✅ | Offline path may place some limits on the right |
+| Matrices (`matrix` / `bmatrix` / `pmatrix` / `vmatrix`), `cases`, `array` | ✅ | ✅ | — |
+| Accents & stacking (`\hat` / `\bar` / `\vec` / `\dot` / `\ddot`, `\overset` / `\underset` / `\substack`) | ✅ | ✅ | — |
+| Font commands (`\mathbf` / `\mathcal` / `\mathrm` / `\boldsymbol`) | ✅ | ✅ | — |
+| `\mid` conditional bar | ✅ | ✅ | Normalized to `\|` by `sanitize_latex` |
+| Multi-line environments (`aligned` / `split` / `gather` / `align` / `multline`) | ⚠️ | ⚠️ | Rewritten to `matrix`; alignment semantics lost |
+| `\label` / `\nonumber` / `\notag` | ⚠️ | ⚠️ | Stripped before conversion |
+| Chinese `\text{}` | ⚠️ | ✅ | Moved out in reading order; skipped inside environments; CJK-only display formulas trigger `cjk_only_formula` warning |
+| Table cells | ⚠️ | ✅ | Skipped in Word path, filled by offline path (10 pt) |
+| Numbering | ✅ | ✅ | Keep / single / multi-chapter `(2-1)` / strip; dynamic tab stops from section width |
+| Unsupported macros/packages (`\ce{}`, `\SI{}`, `\newcommand`, `\def`, `\tag{}`, `alignat`, `eqnarray`) | ❌ | ❌ | Flagged by preflight `unsupported_latex`; MathType renders red error text, caught by `red_error_objects` (`ok: false`) |
 
 ## Validation and visual check
 
-`validate.py` only inspects XML: object count, OMML residue, LaTeX residue, numbering, and cross-reference fields. **Layout must be checked in a PDF**:
+`validate.py` inspects XML and MathType preview metafiles: object count, OMML residue, LaTeX residue, **WMF/EMF red error text detection (`red_error_objects`)**, numbering, and cross-reference fields. **Visual layout should still be verified in PDF**:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
@@ -228,13 +249,12 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
 python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('out-p1.png')"
 ```
 
-`cross_references` in the report counts:
+Validation report highlights:
 
-- `word_ref_fields`: Word `REF` fields (simple and complex);
-- `resolved` / `broken`: whether the target bookmark exists, with `broken_targets`;
-- `mathtype_refs` / `gotobutton`: MathType reference fields.
+- `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` preview images linked to MathType OLE objects for red text draws (MathType emits red error text for unrecognized commands such as `\ce{}` or `\SI{}`). Any hit fails validation (`ok: false`), eliminating false positives.
+- `cross_references`: counts `word_ref_fields`, `resolved` / `broken` (`broken_targets`), and `mathtype_refs` / `gotobutton`. Broken references emit warnings; refresh with `Ctrl+A → F9` after conversion.
 
-Broken references are **warnings**, not errors: the converter does not rewrite field code. Refresh with `Ctrl+A → F9` after conversion and reconnect any field that still points to a missing bookmark.
+`sanitize_latex` also reports `cjk_skipped_in_env`, `cjk_only_formula`, and `unsupported_latex`.
 
 An OLE object in the PDF is drawn from MathType's cached metafile: a blank box means a broken cache. Check centering, right-aligned numbers, flattened fractions/limits, and equation size against body text.
 
