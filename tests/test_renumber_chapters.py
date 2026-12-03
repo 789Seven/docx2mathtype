@@ -33,6 +33,10 @@ def _heading(text):
     return f'<w:p><w:r><w:t>{text}</w:t></w:r></w:p>'
 
 
+def _h1_style(text):
+    return f'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>'
+
+
 def _ref(text):
     # split across runs on purpose: "式" and the number are separate runs
     return (f'<w:p><w:r><w:t>式</w:t></w:r>'
@@ -94,6 +98,24 @@ class TestRenumberChapters(unittest.TestCase):
         try:
             report = renumber(path)
             self.assertEqual(report["numbers"], ["2-1", "2-2"])
+        finally:
+            os.remove(path)
+
+    def test_unknown_ref_does_not_abort_later_refs_and_variants(self):
+        body = (
+            _heading("第1章 绪论")
+            + _eq(1)
+            + _h1_style("2. 方法")
+            + _eq(2)
+            + '<w:p><w:r><w:t>由式 (99) 与式（1）、公式 (2)、Eq. (2) 可知</w:t></w:r></w:p>'
+        )
+        path = _write(body)
+        try:
+            report = renumber(path)
+            self.assertEqual(report["numbers"], ["1-1", "2-1"])
+            self.assertEqual(report["references_updated"], 3)
+            texts = _texts(path)
+            self.assertIn("式 (99) 与式（1-1）、公式 (2-1)、Eq. (2-1)", texts[-1])
         finally:
             os.remove(path)
 

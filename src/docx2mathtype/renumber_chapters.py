@@ -1,9 +1,10 @@
 """Renumber display equations by chapter, e.g. (1) -> (2-1).
 
-Scans level-1 headings ("2  系统建模") to track the current chapter, rewrites
-every display-equation number (a paragraph that holds a MathType object and
-ends with ``(n)``) as ``(chapter-seq)``, and updates in-text references such
-as ``式 (2)`` to the new labels.
+Scans level-1 headings ("2  系统建模", "第2章 ...", or Word Heading 1 styles)
+to track the current chapter, rewrites every display-equation number (a
+paragraph that holds a MathType object and ends with ``(n)``) as
+``(chapter-seq)``, and updates in-text references such as ``式 (2)``,
+``式（2）``, ``公式 (2)``, ``Eq. (2)``, or ``Equation (2)`` to the new labels.
 
 Only text is changed; MathType objects and their tabs stay untouched.
 
@@ -16,69 +17,95 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import zipfile
 
 from lxml import etree
 
-W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+from .io_utils import M_NS, W_NS, para_w_text, read_docx_items, replace_para_span, write_docx_atomic
+
+W = W_NS
+M = M_NS
 
 HEADING_RE = re.compile(r"^([1-9]\d?)\s{2,}\S")
+DECIMAL_HEADING_RE = re.compile(r"^\d+\.\d+")
+ZH_CHAP_DIGIT_RE = re.compile(r"^第\s*([1-9]\d?)\s*章")
+ZH_CHAP_CN_RE = re.compile(r"^第([一二三四五六七八九十]+)章")
+H1_STYLE_NUM_RE = re.compile(r"^([1-9]\d?)(?:[\s.、]+\S)")
+H1_STYLES = {"Heading1", "Heading 1", "1", "标题 1", "标题1"}
+
 TAIL_NUM_RE = re.compile(r"\((\d+)\)\s*$")
-REF_RE = re.compile(r"式\s*\((\d+)\)")
+REF_RE = re.compile(r"(?P<prefix>(?:公?式|Equations?|Eqs?\.?)\s*)(?P<open>[（(])(?P<num>\d+)(?P<close>[）)])")
+
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _parse_cn_int(s: str) -> int | None:
+    if not s:
+        return None
+    if s == "十":
+        return 10
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = _CN_DIGITS.get(parts[0], 1) if parts[0] else 1
+        ones = _CN_DIGITS.get(parts[1], 0) if parts[1] else 0
+        if parts[0] and parts[0] not in _CN_DIGITS:
+            return None
+        if parts[1] and parts[1] not in _CN_DIGITS:
+            return None
+        return tens * 10 + ones
+    if len(s) == 1 and s in _CN_DIGITS:
+        return _CN_DIGITS[s]
+    return None
 
 
 def para_text(p) -> str:
-    return "".join(t.text or "" for t in p.iter("{%s}t" % W))
+    return para_w_text(p)
 
 
 def replace_span(p, start: int, end: int, new: str) -> bool:
-    """Replace the character span [start, end) of a paragraph's visible text.
+    """Replace the character span [start, end) of a paragraph's visible text."""
+    return replace_para_span(p, start, end, new)
 
-    The paragraph may split the span across several runs; only w:t texts are
-    edited, run formatting is preserved.
-    """
-    nodes = []
-    pos = 0
-    for t in p.iter("{%s}t" % W):
-        txt = t.text or ""
-        nodes.append((t, pos, txt))
-        pos += len(txt)
-    if not nodes:
-        return False
 
-    i = j = None
-    for idx, (_, off, txt) in enumerate(nodes):
-        if i is None and off <= start < off + len(txt):
-            i = idx
-        if off < end <= off + len(txt):
-            j = idx
-            break
-    if i is None or j is None:
-        return False
+def _extract_chapter(p, text: str, current_chapter: int) -> int | None:
+    if p.findall(f".//{{{W}}}object") or p.findall(f".//{{{M}}}oMath"):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if DECIMAL_HEADING_RE.match(stripped):
+        return None
 
-    ti, oi, si = nodes[i]
-    tj, oj, sj = nodes[j]
-    prefix = si[:start - oi]
-    suffix = sj[end - oj:]
-    if i == j:
-        ti.text = prefix + new + suffix
-        ti.set(XML_SPACE, "preserve")
-    else:
-        ti.text = prefix + new
-        ti.set(XML_SPACE, "preserve")
-        for k in range(i + 1, j):
-            nodes[k][0].text = ""
-        tj.text = suffix
-        tj.set(XML_SPACE, "preserve")
-    return True
+    m = HEADING_RE.match(stripped)
+    if m:
+        return int(m.group(1))
+
+    m = ZH_CHAP_DIGIT_RE.match(stripped)
+    if m:
+        return int(m.group(1))
+
+    m = ZH_CHAP_CN_RE.match(stripped)
+    if m:
+        val = _parse_cn_int(m.group(1))
+        if val is not None:
+            return val
+
+    ppr = p.find(f"{{{W}}}pPr")
+    if ppr is not None:
+        pstyle = ppr.find(f"{{{W}}}pStyle")
+        style_val = pstyle.get(f"{{{W}}}val", "") if pstyle is not None else ""
+        if style_val in H1_STYLES:
+            m = H1_STYLE_NUM_RE.match(stripped)
+            if m:
+                return int(m.group(1))
+            if ppr.find(f"{{{W}}}numPr") is not None:
+                return current_chapter + 1
+    return None
 
 
 def renumber(docx: str) -> dict:
-    with zipfile.ZipFile(docx) as zin:
-        items = {n: zin.read(n) for n in zin.namelist()}
+    items = read_docx_items(docx)
     root = etree.fromstring(items["word/document.xml"])
-    body = root.find("{%s}body" % W)
+    body = root.find(f"{{{W}}}body")
 
     chapter = 0
     seq = {}
@@ -87,19 +114,21 @@ def renumber(docx: str) -> dict:
     warnings = []
     eq_para_ids = set()
 
-    paragraphs = [el for el in body if el.tag == "{%s}p" % W]
+    paragraphs = [el for el in body if el.tag == f"{{{W}}}p"]
 
     # pass 1: renumber display equations
     for p in paragraphs:
         text = para_text(p)
-        h = HEADING_RE.match(text)
-        if h and not p.findall(".//{%s}object" % W):
-            chapter = int(h.group(1))
+        ch = _extract_chapter(p, text, chapter)
+        if ch is not None:
+            chapter = ch
             continue
-        if not p.findall(".//{%s}object" % W):
+        if not p.findall(f".//{{{W}}}object"):
             continue
         m = TAIL_NUM_RE.search(text)
         if not m:
+            continue
+        if text[:m.start()].strip():
             continue
         if chapter == 0:
             warnings.append(f"equation outside chapter: {text.strip()[:40]}")
@@ -108,35 +137,34 @@ def renumber(docx: str) -> dict:
         seq[chapter] = seq.get(chapter, 0) + 1
         new = f"{chapter}-{seq[chapter]}"
         mapping[old] = new
-        start = text.rfind(f"({old})")
+        start = m.start()
         if not replace_span(p, start, start + len(f"({old})"), f"({new})"):
             warnings.append(f"could not rewrite number ({old})")
         eq_para_ids.add(id(p))
         numbers.append(new)
 
-    # pass 2: update in-text references "式 (n)" (skip renumbered equations)
+    # pass 2: update in-text references (skip renumbered equations)
     refs_updated = 0
     for p in paragraphs:
         if id(p) in eq_para_ids:
             continue
-        while True:
-            text = para_text(p)
-            m = REF_RE.search(text)
-            if not m:
-                break
-            old = int(m.group(1))
+        text = para_text(p)
+        matches = list(REF_RE.finditer(text))
+        for m in reversed(matches):
+            old = int(m.group("num"))
             if old not in mapping:
-                break
-            if not replace_span(p, m.start(), m.end(), f"式 ({mapping[old]})"):
+                continue
+            replacement = (
+                f"{m.group('prefix')}{m.group('open')}{mapping[old]}{m.group('close')}"
+            )
+            if not replace_span(p, m.start(), m.end(), replacement):
                 warnings.append(f"could not rewrite reference ({old})")
-                break
+                continue
             refs_updated += 1
 
     items["word/document.xml"] = etree.tostring(
         root, xml_declaration=True, encoding="UTF-8", standalone=True)
-    with zipfile.ZipFile(docx, "w", zipfile.ZIP_DEFLATED) as zout:
-        for name, data in items.items():
-            zout.writestr(name, data)
+    write_docx_atomic(docx, items)
 
     return {
         "chapters": {str(k): v for k, v in sorted(seq.items())},

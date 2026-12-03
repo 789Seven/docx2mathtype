@@ -1,15 +1,24 @@
 """Pre-sanitize LaTeX text in a docx before MathType conversion.
 
 Operations:
-  * ``\\begin{aligned}...\\end{aligned}`` -> ``matrix`` (MathType's TeX toggle
-    cannot parse ``aligned``; alignment is lost but the formula renders);
-  * full-width dollar signs -> ASCII ``$``;
+  * ``aligned`` / ``split`` / ``gather`` / ``align`` / ``multline`` (and ``*``
+    variants) -> ``matrix`` (MathType's TeX toggle cannot parse those multi-line
+    environments; alignment is lost but the formula renders);
+  * strip non-visual ``\\label{...}``, ``\\nonumber``, ``\\notag`` inside
+    formulas;
+  * full-width formula delimiters (``＄`` -> ``$``, ``\\［`` / ``\\］`` ->
+    ``\\[`` / ``\\]``) normalized without touching Chinese prose brackets
+    such as ``［1］``;
   * ``\\text{中文}`` inside a formula -> the Chinese text is moved OUT of the
-    formula (MathType mis-encodes CJK inside equations).  Example:
-    ``$\\text{电压}=\\frac{U}{I}$`` -> ``电压 $=\\frac{U}{I}$``.  Formulas whose
-    whole content is ``\\text{中文}`` are replaced by the plain text;
+    formula in original reading order (MathType mis-encodes CJK inside
+    equations).  Example: ``$\\text{电压}=\\frac{U}{I}$`` -> ``电压 $=\\frac{U}{I}$``.
+    Formulas inside environments like ``cases``/``matrix`` are left untouched
+    to avoid breaking ``\\begin``/``\\end`` balance;
   * ``\\mid`` -> ``|`` inside formulas (MathType renders ``\\mid`` as a bar
-    followed by an unbalanced space, e.g. ``P(A| B)``).
+    followed by an unbalanced space, e.g. ``P(A| B)``);
+  * preflight warning for unsupported macros/packages such as ``\\ce{}``,
+    ``\\SI{}``, ``\\newcommand``, ``\\def``, ``\\tag{}``, ``alignat``, and
+    ``eqnarray``.
 
 Usage:
     python -m docx2mathtype.sanitize_latex document.docx [--json]
@@ -20,22 +29,34 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import zipfile
 
 from lxml import etree
 
-W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+from .io_utils import W_NS, para_w_text, read_docx_items, replace_para_span, write_docx_atomic
 
-REPLACEMENTS = (
-    (r"\begin{aligned}", r"\begin{matrix}"),
-    (r"\end{aligned}", r"\end{matrix}"),
-    ("\uff04", "$"),
-    ("\uff3b", "["), ("\uff3d", "]"),
+W = W_NS
+
+MULTILINE_ENV_RE = re.compile(
+    r"\\(begin|end)\{(?:aligned\*?|split|gather\*?|align\*?|multline\*?)\}"
+)
+STRIP_CMD_RE = re.compile(r"\\label\{[^}]*\}|\\(?:nonumber|notag)(?![A-Za-z])")
+
+UNSUPPORTED_PATTERNS = (
+    (r"\ce{}", re.compile(r"\\ce\s*\{")),
+    (r"\SI{}", re.compile(r"\\(?:SI|si|num)\s*\{")),
+    (r"\newcommand", re.compile(r"\\(?:re)?newcommand\b")),
+    (r"\def", re.compile(r"\\def\s*\\")),
+    (r"\tag{}", re.compile(r"\\tag\s*\{")),
+    ("alignat/eqnarray", re.compile(r"\\begin\{(?:alignat\*?|eqnarray\*?)\}")),
 )
 
+DELIM_RE = re.compile(r"\uff04|[\\\uff3c]\uff3b|[\\\uff3c]\uff3d")
 CJK_TEXT_RE = re.compile(r"\\text\{([^}]*[\u4e00-\u9fa5][^}]*)\}")
-FORMULA_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|\$(?!\$)([^$]+?)\$")
+FORMULA_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|(?<!\\)\$(?!\$)([^$]+?)(?<!\\)\$", re.S)
 MID_RE = re.compile(r"\\mid(?![A-Za-z])")
+ENV_RE = re.compile(r"\\begin\{([^}]+)\}")
+EDGE_SPACE_LEFT_RE = re.compile(r"(?:\\qquad|\\quad|\\[,;: ]|\s)+$")
+EDGE_SPACE_RIGHT_RE = re.compile(r"^(?:\\qquad|\\quad|\\[,;: ]|\s)+")
 
 
 def _formula_parts(m):
@@ -46,29 +67,83 @@ def _formula_parts(m):
     return "$", m.group(3), "$", False
 
 
+def _has_cjk_inside_env(inner: str) -> bool:
+    """Return True if CJK \\text{} appears inside a \\begin{...} environment."""
+    if not ENV_RE.search(inner):
+        return False
+    for m in re.finditer(r"\\begin\{([^}]+)\}(.*?)\\end\{\1\}", inner, re.S):
+        if CJK_TEXT_RE.search(m.group(2)):
+            return True
+    return False
+
+
+def _trim_math_fragment(frag: str, trim_left: bool, trim_right: bool) -> str:
+    if trim_left:
+        frag = EDGE_SPACE_RIGHT_RE.sub("", frag)
+    if trim_right:
+        frag = EDGE_SPACE_LEFT_RE.sub("", frag)
+    return frag.strip()
+
+
+def detect_unsupported_latex(formula: str) -> list[dict]:
+    """Return unsupported LaTeX command descriptors found inside ``formula``."""
+    found: list[dict] = []
+    snippet = formula.strip()
+    if len(snippet) > 80:
+        snippet = snippet[:77] + "..."
+    for cmd_name, pat in UNSUPPORTED_PATTERNS:
+        if pat.search(formula):
+            found.append({"command": cmd_name, "snippet": snippet})
+    return found
+
+
 def split_cjk_formulas(text: str) -> tuple[str, int]:
-    """Move ``\\text{中文}`` out of formulas inside one text node.
+    """Move ``\\text{中文}`` out of formulas in original reading order.
 
     Display formulas are demoted to inline so the Chinese text and the
-    remaining formula stay on one line (a display equation would occupy its
-    own line and leave the text stranded above it).
+    remaining formula segments stay on one line.  Formulas containing CJK
+    inside environments (e.g. ``cases``) are left untouched to preserve
+    environment balance.
     """
     n = 0
 
     def repl(m):
         nonlocal n
         open_, inner, close, display = _formula_parts(m)
-        cjks = CJK_TEXT_RE.findall(inner)
-        if not cjks:
+        if not CJK_TEXT_RE.search(inner):
             return m.group(0)
-        cleaned = CJK_TEXT_RE.sub("", inner).strip()
+        if _has_cjk_inside_env(inner):
+            return m.group(0)
+
+        parts = CJK_TEXT_RE.split(inner)
+        tokens: list[tuple[str, str]] = []
+        last_idx = len(parts) - 1
+        for idx, part in enumerate(parts):
+            if idx % 2 == 1:
+                cjk = part.strip()
+                if cjk:
+                    tokens.append(("cjk", cjk))
+            else:
+                frag = _trim_math_fragment(
+                    part,
+                    trim_left=(idx > 0),
+                    trim_right=(idx < last_idx),
+                )
+                if frag:
+                    tokens.append(("math", frag))
+
         n += 1
-        cjk_text = " ".join(c.strip() for c in cjks)
-        if not cleaned:
-            return cjk_text
-        if display:
-            return cjk_text + " $" + cleaned + "$"
-        return cjk_text + " " + open_ + cleaned + close
+        if not tokens:
+            return ""
+        math_open = "$" if display else open_
+        math_close = "$" if display else close
+        rendered: list[str] = []
+        for kind, val in tokens:
+            if kind == "cjk":
+                rendered.append(val)
+            else:
+                rendered.append(f"{math_open}{val}{math_close}")
+        return " ".join(rendered)
 
     return FORMULA_RE.sub(repl, text), n
 
@@ -94,39 +169,104 @@ def normalize_mid(text: str) -> tuple[str, int]:
     return FORMULA_RE.sub(repl, text), n
 
 
+def _normalize_delimiters_in_para(p) -> dict[str, int]:
+    """Normalize full-width formula delimiters in a paragraph via spans."""
+    text = para_w_text(p)
+    matches = list(DELIM_RE.finditer(text))
+    counts: dict[str, int] = {}
+    for m in reversed(matches):
+        ch = m.group(0)
+        if ch == "\uff04":
+            repl = "$"
+        elif ch.endswith("\uff3b"):
+            repl = r"\["
+        else:
+            repl = r"\]"
+        if replace_para_span(p, m.start(), m.end(), repl):
+            counts[ch] = counts.get(ch, 0) + 1
+    return counts
+
+
 def sanitize(docx: str) -> dict:
-    with zipfile.ZipFile(docx) as zin:
-        items = {n: zin.read(n) for n in zin.namelist()}
-    xml = items["word/document.xml"].decode("utf-8")
+    items = read_docx_items(docx)
+    root = etree.fromstring(items["word/document.xml"])
 
-    counts = {}
-    for old, new in REPLACEMENTS:
-        n = xml.count(old)
-        if n:
-            xml = xml.replace(old, new)
-            counts[old] = n
+    counts: dict[str, int] = {}
+    cjk_moved = mid_replaced = cjk_skipped_in_env = cjk_only_formula = 0
+    unsupported: list[dict] = []
+    warnings: list[str] = []
 
-    root = etree.fromstring(xml.encode("utf-8"))
-    cjk_moved = mid_replaced = 0
-    for t in root.findall(".//{%s}t" % W):
-        if not t.text:
+    for p in root.iter(f"{{{W}}}p"):
+        delim_counts = _normalize_delimiters_in_para(p)
+        for k, v in delim_counts.items():
+            counts[k] = counts.get(k, 0) + v
+
+        text = para_w_text(p)
+        if "$" not in text and "\\[" not in text:
             continue
-        new_text, n_mid = normalize_mid(t.text)
-        new_text, n_cjk = split_cjk_formulas(new_text)
-        if n_mid or n_cjk:
-            t.text = new_text
-            t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-            cjk_moved += n_cjk
+
+        matches = list(FORMULA_RE.finditer(text))
+        for m in reversed(matches):
+            raw_formula = m.group(0)
+            is_display = m.group(1) is not None or m.group(2) is not None
+            updated = raw_formula
+
+            def _env_repl(em):
+                tok = em.group(0)
+                counts[tok] = counts.get(tok, 0) + 1
+                return f"\\{em.group(1)}{{matrix}}"
+
+            updated = MULTILINE_ENV_RE.sub(_env_repl, updated)
+
+            def _strip_repl(sm):
+                tok = sm.group(0)
+                counts[tok] = counts.get(tok, 0) + 1
+                return ""
+
+            updated = STRIP_CMD_RE.sub(_strip_repl, updated)
+
+            updated, n_mid = normalize_mid(updated)
             mid_replaced += n_mid
+
+            before_cjk = updated
+            updated, n_cjk = split_cjk_formulas(updated)
+            cjk_moved += n_cjk
+            if n_cjk == 0 and CJK_TEXT_RE.search(before_cjk):
+                cjk_skipped_in_env += 1
+            elif n_cjk > 0 and is_display and "$" not in updated and "\\[" not in updated:
+                cjk_only_formula += 1
+                warnings.append(
+                    f"display formula became plain text after removing CJK (check orphan number): {updated[:60]}"
+                )
+
+            if len(unsupported) < 50:
+                for item in detect_unsupported_latex(updated):
+                    if len(unsupported) < 50:
+                        unsupported.append(item)
+
+            if updated != raw_formula:
+                replace_para_span(p, m.start(), m.end(), updated)
+
+    if unsupported:
+        cmds = sorted({u["command"] for u in unsupported})
+        warnings.append(
+            f"{len(unsupported)} formula(s) use unsupported LaTeX ({', '.join(cmds)}) "
+            "that MathType renders as red error text"
+        )
 
     items["word/document.xml"] = etree.tostring(
         root, xml_declaration=True, encoding="UTF-8", standalone=True)
-    with zipfile.ZipFile(docx, "w", zipfile.ZIP_DEFLATED) as zout:
-        for name, data in items.items():
-            zout.writestr(name, data)
-    return {"replacements": counts, "cjk_out_of_formula": cjk_moved,
-            "mid_normalized": mid_replaced,
-            "total": sum(counts.values()) + cjk_moved + mid_replaced}
+    write_docx_atomic(docx, items)
+    return {
+        "replacements": counts,
+        "cjk_out_of_formula": cjk_moved,
+        "cjk_skipped_in_env": cjk_skipped_in_env,
+        "cjk_only_formula": cjk_only_formula,
+        "mid_normalized": mid_replaced,
+        "unsupported_latex": unsupported,
+        "warnings": warnings,
+        "total": sum(counts.values()) + cjk_moved + mid_replaced,
+    }
 
 
 def main():

@@ -19,7 +19,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import zipfile
+
+from .io_utils import read_docx_items, write_docx_atomic
 
 
 # --------------------------------------------------------------------------
@@ -191,8 +192,7 @@ def main():
             manifest = json.load(f)
         markers = [e["marker"] for e in manifest.get("equations", [])]
 
-    with zipfile.ZipFile(args.docx) as zin:
-        items = {n: zin.read(n) for n in zin.namelist()}
+    items = read_docx_items(args.docx)
     xml = items["word/document.xml"].decode("utf-8")
 
     xml, n_section, n_norm = normalize_all(xml, args.chapter)
@@ -201,9 +201,7 @@ def main():
     stats = inspect(xml, markers)
 
     items["word/document.xml"] = xml.encode("utf-8")
-    with zipfile.ZipFile(args.docx, "w", zipfile.ZIP_DEFLATED) as z:
-        for n, data in items.items():
-            z.writestr(n, data)
+    write_docx_atomic(args.docx, items)
 
     report = {
         "ok": stats["markers_left"] == 0,

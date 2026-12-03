@@ -4,7 +4,7 @@ This is the no-Word, no-MathType path (e.g. CI, Linux via Wine-free pipeline,
 or machines without MathType installed):
 
 1. LaTeX text formulas (``$...$``, ``$$...$$``, ``\\[...\\]``) are rewritten as
-   OMML using ``latex2mathml`` + Microsoft's ``MML2OMML.XSL``;
+   OMML using ``latex2mathml`` + ``MML2OMML.XSL`` (or pure-Python fallback);
 2. ``omml-converter`` replaces every OMML equation with a MathType OLE object
    (``Equation.DSMT6`` by default);
 3. the ProgID is normalized to ``Equation.DSMT4`` (MathType 7 registration).
@@ -19,26 +19,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
-import zipfile
 
 from .fallback_omml import fallback
-
-W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+from .io_utils import read_docx_items, write_docx_atomic
 
 
 def normalize_progid(docx: str, old: str = "Equation.DSMT6",
                      new: str = "Equation.DSMT4") -> int:
-    with zipfile.ZipFile(docx) as zin:
-        items = {n: zin.read(n) for n in zin.namelist()}
+    items = read_docx_items(docx)
     xml = items["word/document.xml"].decode("utf-8")
     n = xml.count(old)
     if n:
         xml = xml.replace(old, new)
         items["word/document.xml"] = xml.encode("utf-8")
-        with zipfile.ZipFile(docx, "w", zipfile.ZIP_DEFLATED) as zout:
-            for name, data in items.items():
-                zout.writestr(name, data)
+        write_docx_atomic(docx, items)
     return n
 
 

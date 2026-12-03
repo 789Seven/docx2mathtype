@@ -1,4 +1,4 @@
-# convert.ps1 - turn LaTeX text formulas in a Word document into MathType objects.
+﻿# convert.ps1 - turn LaTeX text formulas in a Word document into MathType objects.
 #
 # Input : an existing .docx containing LaTeX text formulas:
 #           $...$      inline
@@ -35,11 +35,22 @@ $nSkipTable = 0
 $nRenumber = 0
 $nStrip = 0
 $warnings = [System.Collections.Generic.List[string]]::new()
-$progressBase = if ($ProgressPath) { $ProgressPath } else { $OutputPath + '.progress' }
+$InputPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $InputPath))
+$OutputPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $OutputPath))
+$outDir = [System.IO.Path]::GetDirectoryName($OutputPath)
+if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
+    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+}
+$progressBase = if ($ProgressPath) {
+    [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $ProgressPath))
+} else {
+    $OutputPath + '.progress'
+}
 $progressDoc = $progressBase + '.docx'
 $progressJson = $progressBase + '.json'
 $totalParas = 0
 $nextIndex = 0
+$pi = 0
 $resumed = [bool]$Resume
 $errors = [System.Collections.Generic.List[string]]::new()
 
@@ -91,6 +102,29 @@ function Find-TextIn([string]$needle, [int]$from, [int]$to) {
     return -1
 }
 
+function Test-EscapedDollar([int]$pos, [int]$paraStart) {
+    if ($pos -le $paraStart) { return $false }
+    return ($doc.Range($pos - 1, $pos).Text -eq '\')
+}
+
+function Test-LikelyCurrency([string]$tex) {
+    if ([string]::IsNullOrEmpty($tex)) { return $true }
+    if ($tex -match '^\s|\s$') { return $true }
+    if ($tex -match '^\d+(?:\.\d+)?\s+[^=+\-*/^_{}()<>\\]') { return $true }
+    return $false
+}
+
+function Strip-TrailingNumberAndCheckDisplay([object]$para) {
+    $raw = $para.Range.Text
+    $m = [regex]::Match($raw, '\s*\(\s*\d+([.-]\d+)?\s*\)\s*$')
+    $withoutNum = if ($m.Success) { $raw.Substring(0, $m.Index) } else { $raw }
+    $plain = $withoutNum -replace "`t", "" -replace "`r", "" -replace [char]1, "" -replace [char]2, ""
+    return [ordered]@{
+        is_display_only = ($plain.Trim() -eq "")
+        match           = $m
+    }
+}
+
 function Convert-Paragraph([int]$pi) {
     $para = $doc.Paragraphs.Item($pi)
     if (-not $IncludeTables -and $para.Range.Tables.Count -gt 0) {
@@ -121,23 +155,36 @@ function Convert-Paragraph([int]$pi) {
             $errors.Add("object count mismatch (display \\[...\\])")
         }
         $para = $doc.Paragraphs.Item($pi)
+        $pStart = $para.Range.Start
         $pEnd = $para.Range.End
-        $searchFrom = $para.Range.Start
+        $searchFrom = $pStart
         $guardB += 1
         if ($guardB -gt 200) { break }
     }
 
-    $searchFrom = $para.Range.Start
+    $pStart = $para.Range.Start
+    $searchFrom = $pStart
     $guard = 0
     while ($true) {
         $p1 = Find-DollarIn $searchFrom $pEnd
         if ($p1 -lt 0) { break }
+        if (Test-EscapedDollar $p1 $pStart) {
+            $searchFrom = $p1 + 1
+            continue
+        }
         $p2 = Find-DollarIn ($p1 + 1) $pEnd
+        if ($p2 -lt 0) { break }
+        while ($p2 -ge 0 -and (Test-EscapedDollar $p2 $pStart)) {
+            $p2 = Find-DollarIn ($p2 + 1) $pEnd
+        }
         if ($p2 -lt 0) { break }
 
         $display = ($p2 -eq ($p1 + 1))
         if ($display) {
             $p3 = Find-DollarIn ($p2 + 1) $pEnd
+            while ($p3 -ge 0 -and (Test-EscapedDollar $p3 $pStart)) {
+                $p3 = Find-DollarIn ($p3 + 1) $pEnd
+            }
             if ($p3 -lt 0) { break }
             $p4 = Find-DollarIn ($p3 + 1) $pEnd
             if ($p4 -ne ($p3 + 1)) { $searchFrom = $p1 + 1; continue }
@@ -147,6 +194,10 @@ function Convert-Paragraph([int]$pi) {
         }
         else {
             $tex = $doc.Range($p1 + 1, $p2).Text
+            if (Test-LikelyCurrency $tex) {
+                $searchFrom = $p1 + 1
+                continue
+            }
             $len = ($p2 + 1) - $p1
             $repl = '$' + $tex + '$'
         }
@@ -189,7 +240,8 @@ function Convert-Paragraph([int]$pi) {
         }
         # the paragraph shrank: refresh its bounds and scan again from the top
         $para = $doc.Paragraphs.Item($pi)
-        $searchFrom = $para.Range.Start
+        $pStart = $para.Range.Start
+        $searchFrom = $pStart
         $pEnd = $para.Range.End
         $guard += 1
         if ($guard -gt 200) { break }
@@ -237,10 +289,10 @@ try {
     # 1) LaTeX text formulas -> MathType (paragraph by paragraph, resumable)
     for ($pi = $nextIndex; $pi -ge 1; $pi--) {
         Convert-Paragraph $pi
-        @{ next_index = $pi - 1; total = $totalParas } | ConvertTo-Json |
-            Set-Content -LiteralPath $progressJson -Encoding UTF8
         if ((($totalParas - $pi) + 1) % $ChunkSize -eq 0 -and $pi -gt 1) {
             $doc.SaveAs2($progressDoc, 16)
+            @{ next_index = $pi - 1; total = $totalParas } | ConvertTo-Json |
+                Set-Content -LiteralPath $progressJson -Encoding UTF8
             Write-Host "progress snapshot: $($totalParas - $pi + 1)/$totalParas paragraphs"
         }
         if (($totalParas - $pi) % 50 -eq 0 -and $pi -lt $totalParas) {
@@ -264,16 +316,13 @@ try {
         for ($pi = $doc.Paragraphs.Count; $pi -ge 1; $pi--) {
             $para = $doc.Paragraphs.Item($pi)
             if ($para.Range.InlineShapes.Count -lt 1) { continue }
-            $plain = $para.Range.Text
-            $plain = $plain -replace "`t", ""
-            $plain = $plain -replace [char]1, ""
-            $plain = $plain -replace [char]2, ""
-            if ($plain.Trim() -ne "") { continue }
-            $m = [regex]::Match($para.Range.Text, '\s*\(\s*\d+([.-]\d+)?\s*\)\s*$')
+            $info = Strip-TrailingNumberAndCheckDisplay $para
+            if (-not $info.is_display_only) { continue }
+            $m = $info.match
             if ($m.Success) {
                 $s = $para.Range.Start + $m.Index
-                $e = $s + $m.Length - 1
-                if ($e -gt $s -and $s -ge $para.Range.Start -and $e -le ($para.Range.End - 1)) {
+                $e = [Math]::Min($para.Range.End - 1, $s + $m.Length)
+                if ($e -gt $s -and $s -ge $para.Range.Start) {
                     $doc.Range($s, $e).Delete() | Out-Null
                     $nStrip += 1
                 }
@@ -295,18 +344,13 @@ try {
         for ($pi = $doc.Paragraphs.Count; $pi -ge 1; $pi--) {
             $para = $doc.Paragraphs.Item($pi)
             if ($para.Range.InlineShapes.Count -lt 1) { continue }
-            $plain = $para.Range.Text
-            $plain = $plain -replace "`t", ""
-            $plain = $plain -replace [char]1, ""
-            $plain = $plain -replace [char]2, ""
-            $plain = $plain.Trim()
-            if ($plain -ne "") { continue }   # inline equations keep no number
-            $text = $para.Range.Text
-            $m = [regex]::Match($text, '\s*\(\s*\d+([.-]\d+)?\s*\)\s*$')
+            $info = Strip-TrailingNumberAndCheckDisplay $para
+            if (-not $info.is_display_only) { continue }   # inline equations keep no number
+            $m = $info.match
             if ($m.Success) {
                 $s = $para.Range.Start + $m.Index
-                $e = $s + $m.Length - 1
-                if ($e -gt $s -and $s -ge $para.Range.Start -and $e -le ($para.Range.End - 1)) {
+                $e = [Math]::Min($para.Range.End - 1, $s + $m.Length)
+                if ($e -gt $s -and $s -ge $para.Range.Start) {
                     $doc.Range($s, $e).Delete() | Out-Null
                 }
             }
@@ -330,7 +374,7 @@ try {
 catch {
     $errors.Add($_.Exception.Message)
     try {
-        if ($null -ne $doc) {
+        if ($null -ne $doc -and $pi -ge 1) {
             $doc.SaveAs2($progressDoc, 16)
             @{ next_index = [Math]::Max(1, $pi); total = $totalParas } | ConvertTo-Json |
                 Set-Content -LiteralPath $progressJson -Encoding UTF8

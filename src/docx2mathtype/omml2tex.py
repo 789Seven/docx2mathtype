@@ -7,30 +7,69 @@ inline, ``\\[...\\]`` for display) inside a copy of the document.  The markers
 are then converted to real MathType objects by ``convert.ps1`` (Word + the
 MathType TeX toggle), so both OMML and pre-existing LaTeX text share one path.
 
-OMML -> MathML : OMML2MML.XSL shipped with Microsoft Office
+OMML -> MathML : OMML2MML.XSL shipped with Microsoft Office (or pure-Python
+                 ``omml_converter.omml_to_mathml`` fallback when unavailable)
 MathML -> LaTeX: a small built-in converter (no extra dependency)
 """
 
 from __future__ import annotations
 
 import os
-import shutil
-import tempfile
-import zipfile
 
 from lxml import etree
 
-W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
-MML_NS = "http://www.w3.org/1998/Math/MathML"
+from .io_utils import M_NS, W_NS, XML_SPACE, read_docx_items, write_docx_atomic
 
 _MO = {
     "\u2212": "-", "\u00d7": r"\times", "\u00f7": r"\div",
     "\u2264": r"\le", "\u2265": r"\ge", "\u2260": r"\ne",
     "\u2211": r"\sum", "\u220f": r"\prod", "\u222b": r"\int",
-    "\u221d": r"\propto", "\u00b1": r"\pm", "\u221e": r"\infty",
-    "\u2192": r"\to", "\u2208": r"\in",
+    "\u221d": r"\propto", "\u00b1": r"\pm", "\u2213": r"\mp",
+    "\u221e": r"\infty",
+    "\u2192": r"\to", "\u2190": r"\leftarrow", "\u2194": r"\leftrightarrow",
+    "\u21d2": r"\Rightarrow", "\u21d0": r"\Leftarrow", "\u21d4": r"\Leftrightarrow",
+    "\u2208": r"\in", "\u2209": r"\notin",
+    "\u2202": r"\partial", "\u2207": r"\nabla",
+    "\u2248": r"\approx", "\u2261": r"\equiv", "\u223c": r"\sim",
+    "\u2243": r"\simeq", "\u2245": r"\cong",
+    "\u2282": r"\subset", "\u2286": r"\subseteq",
+    "\u2283": r"\supset", "\u2287": r"\supseteq",
+    "\u222a": r"\cup", "\u2229": r"\cap",
+    "\u2200": r"\forall", "\u2203": r"\exists", "\u2205": r"\emptyset",
+    "\u22c5": r"\cdot", "\u00b7": r"\cdot",
+    "\u22ef": r"\cdots", "\u2026": r"\ldots",
+    "\u27e8": r"\langle", "\u27e9": r"\rangle",
+    "\u22a5": r"\perp", "\u2225": r"\parallel",
+    "\u2218": r"\circ", "\u2297": r"\otimes", "\u2295": r"\oplus",
+    "\u2227": r"\land", "\u2228": r"\lor", "\u00ac": r"\neg",
 }
+
+_GREEK = {
+    "\u03b1": r"\alpha", "\u03b2": r"\beta", "\u03b3": r"\gamma",
+    "\u03b4": r"\delta", "\u03b5": r"\varepsilon", "\u03f5": r"\epsilon",
+    "\u03b6": r"\zeta", "\u03b7": r"\eta", "\u03b8": r"\theta",
+    "\u03d1": r"\vartheta", "\u03b9": r"\iota", "\u03ba": r"\kappa",
+    "\u03bb": r"\lambda", "\u03bc": r"\mu", "\u03bd": r"\nu",
+    "\u03be": r"\xi", "\u03c0": r"\pi", "\u03d6": r"\varpi",
+    "\u03c1": r"\rho", "\u03f1": r"\varrho", "\u03c3": r"\sigma",
+    "\u03c2": r"\varsigma", "\u03c4": r"\tau", "\u03c5": r"\upsilon",
+    "\u03c6": r"\varphi", "\u03d5": r"\phi", "\u03c7": r"\chi",
+    "\u03c8": r"\psi", "\u03c9": r"\omega",
+    "\u0393": r"\Gamma", "\u0394": r"\Delta", "\u0398": r"\Theta",
+    "\u039b": r"\Lambda", "\u039e": r"\Xi", "\u03a0": r"\Pi",
+    "\u03a3": r"\Sigma", "\u03a5": r"\Upsilon", "\u03a6": r"\Phi",
+    "\u03a8": r"\Psi", "\u03a9": r"\Omega",
+}
+
+_ACCENTS_OVER = {
+    "^": "hat", "\u02c6": "hat", "\u0302": "hat",
+    "~": "tilde", "\u02dc": "tilde", "\u0303": "tilde",
+    "\u02d9": "dot", "\u0307": "dot",
+    "\u00a8": "ddot", "\u0308": "ddot",
+    "\u2192": "vec", "\u20d7": "vec", r"\to": "vec",
+}
+_BAR_OVER = {"\u00af", "\u02c9", "\u0304", "_"}
+_BAR_UNDER = {"_", "\u00af", "\u0332"}
 
 
 def find_omml2mml_xsl() -> str:
@@ -50,8 +89,25 @@ def find_omml2mml_xsl() -> str:
     )
 
 
+def _load_omml_to_mathml():
+    try:
+        xslt = etree.XSLT(etree.parse(find_omml2mml_xsl()))
+        return lambda eq: xslt(etree.fromstring(etree.tostring(eq))).getroot()
+    except FileNotFoundError:
+        from omml_converter.omml_to_mathml import omml_to_mathml
+        return omml_to_mathml
+
+
 def _local(el) -> str:
     return etree.QName(el).localname
+
+
+def _map_token(text: str) -> str:
+    if text in _GREEK:
+        return _GREEK[text]
+    if text in _MO:
+        return _MO[text]
+    return text
 
 
 def mathml_to_latex(el) -> str:
@@ -64,6 +120,8 @@ def mathml_to_latex(el) -> str:
 
     if tag == "mi":
         text = (el.text or "").strip()
+        if text in _GREEK:
+            return _GREEK[text]
         if len(text) > 1 and text.isalpha():
             return r"\mathrm{%s}" % text
         return text
@@ -73,7 +131,9 @@ def mathml_to_latex(el) -> str:
 
     if tag == "mo":
         text = (el.text or "").strip()
-        return _MO.get(text, text)
+        if text == "\u2061":  # invisible function application
+            return " "
+        return _map_token(text)
 
     if tag == "mtext":
         return r"\text{%s}" % (el.text or "").strip()
@@ -109,8 +169,20 @@ def mathml_to_latex(el) -> str:
         return "{%s}_{%s}^{%s}" % (base, sub, sup)
 
     if tag in ("munder", "mover", "munderover"):
-        kids = list(el)
-        base = mathml_to_latex(kids[0]).strip("{}")
+        base_raw = mathml_to_latex(kids[0])
+        base = base_raw.strip("{}")
+        if tag == "mover" and len(kids) == 2:
+            over_raw = (kids[1].text or "").strip() or mathml_to_latex(kids[1]).strip()
+            if over_raw in _ACCENTS_OVER:
+                return r"\%s{%s}" % (_ACCENTS_OVER[over_raw], base)
+            if over_raw in _BAR_OVER:
+                cmd = "bar" if len(base) <= 1 or base.startswith("\\") else "overline"
+                return r"\%s{%s}" % (cmd, base)
+        if tag == "munder" and len(kids) == 2:
+            under_raw = (kids[1].text or "").strip() or mathml_to_latex(kids[1]).strip()
+            if under_raw in _BAR_UNDER:
+                return r"\underline{%s}" % base
+
         sub = mathml_to_latex(kids[1]) if len(kids) >= 2 else ""
         sup = mathml_to_latex(kids[2]) if len(kids) >= 3 else ""
         parts = ""
@@ -154,9 +226,9 @@ def _is_display(element) -> bool:
 
 
 def _text_run(text: str):
-    r = etree.Element("{%s}r" % W_NS)
-    t = etree.SubElement(r, "{%s}t" % W_NS)
-    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    r = etree.Element(f"{{{W_NS}}}r")
+    t = etree.SubElement(r, f"{{{W_NS}}}t")
+    t.set(XML_SPACE, "preserve")
     t.text = text
     return r
 
@@ -181,18 +253,17 @@ def collect_unknown_tags(root) -> list[str]:
 
 def convert_docx(src: str, dst: str) -> dict:
     """Rewrite all OMML equations in ``src`` as LaTeX text, saving to ``dst``."""
-    transform = etree.XSLT(etree.parse(find_omml2mml_xsl()))
-    with zipfile.ZipFile(src) as zin:
-        items = {n: zin.read(n) for n in zin.namelist()}
+    to_mathml = _load_omml_to_mathml()
+    items = read_docx_items(src)
 
     root = etree.fromstring(items["word/document.xml"])
-    equations = root.findall(".//{%s}oMath" % M_NS)
+    equations = root.findall(f".//{{{M_NS}}}oMath")
     n_inline = n_display = n_fail = 0
     unknown_all = set()
     for eq in equations:
         try:
             node = etree.fromstring(etree.tostring(eq))
-            mathml = transform(node).getroot()
+            mathml = to_mathml(node)
             unknown_all.update(collect_unknown_tags(mathml))
             latex = mathml_to_latex(mathml).strip()
         except Exception:
@@ -214,16 +285,7 @@ def convert_docx(src: str, dst: str) -> dict:
 
     items["word/document.xml"] = etree.tostring(
         root, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-    tmp_dir = tempfile.mkdtemp(prefix="omml2tex_")
-    try:
-        tmp_path = os.path.join(tmp_dir, os.path.basename(dst))
-        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
-            for name, data in items.items():
-                zout.writestr(name, data)
-        shutil.move(tmp_path, dst)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    write_docx_atomic(dst, items)
 
     return {
         "omml_total": len(equations),

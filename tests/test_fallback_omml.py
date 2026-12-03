@@ -1,0 +1,101 @@
+"""Tests for fallback_omml (pure-Python MathML->OMML and object preservation)."""
+
+import os
+import tempfile
+import unittest
+import zipfile
+from unittest import mock
+
+from lxml import etree
+
+from docx2mathtype.fallback_omml import fallback, latex_to_omml
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+DOC = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{w}" xmlns:m="{m}" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:v="urn:schemas-microsoft-com:vml">
+  <w:body>{body}</w:body>
+</w:document>"""
+
+
+def _write_docx(body: str) -> str:
+    fd, path = tempfile.mkstemp(suffix=".docx")
+    os.close(fd)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+        )
+        z.writestr("word/document.xml", DOC.format(w=W, m=M, body=body))
+    return path
+
+
+class TestFallbackOmml(unittest.TestCase):
+    def test_preserves_existing_mathtype_and_bold_formatting(self):
+        body = (
+            '<w:p>'
+            '<w:r><w:object><v:shape/><o:OLEObject Type="Embed" ProgID="Equation.DSMT4"/></w:object></w:r>'
+            '<w:r><w:rPr><w:b/></w:rPr><w:t>加粗说明 </w:t></w:r>'
+            '<w:r><w:rPr><w:b/></w:rPr><w:t>$x^2 + 1$</w:t></w:r>'
+            '</w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                rep = fallback(path)
+            self.assertEqual(rep["fallback_inline"], 1)
+            root = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            self.assertEqual(len(root.findall(f".//{{{W}}}object")), 1)
+            self.assertEqual(len(root.findall(f".//{{{M}}}oMath")), 1)
+            self.assertTrue(root.findall(f".//{{{W}}}rPr/{{{W}}}b"))
+        finally:
+            os.remove(path)
+
+    def test_pure_python_omml_compatible_with_omml_converter(self):
+        import omml_converter
+
+        omml_str = latex_to_omml(r"\frac{a}{b} + \sqrt{x} + \sum_{k=1}^{n} k", xsl=None)
+        omml_el = etree.fromstring(omml_str)
+        self.assertEqual(omml_el.tag, f"{{{M}}}oMath")
+
+        body = f'<w:p><w:r><w:t>$$\\frac{{a}}{{b}} + \\sqrt{{x}} + \\sum_{{k=1}}^{{n}} k$$</w:t></w:r></w:p>'
+        path = _write_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                fallback(path, include_tables=True)
+            summary = omml_converter.convert(path, path)
+            self.assertEqual(summary.found, 1)
+            self.assertEqual(summary.converted, 1)
+            self.assertEqual(summary.errors, 0)
+        finally:
+            os.remove(path)
+
+
+    def test_display_formula_tab_number_in_same_run(self):
+        body = '<w:p><w:r><w:t>$$x^2$$</w:t><w:tab/><w:t>(1)</w:t></w:r></w:p>'
+        path = _write_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                rep = fallback(path)
+            self.assertEqual(rep["fallback_display"], 1)
+            xml = zipfile.ZipFile(path).read("word/document.xml").decode("utf-8")
+            self.assertIn("oMathPara", xml)
+            self.assertEqual(xml.count("<w:tab"), 1)
+            self.assertIn("(1)", xml)
+        finally:
+            os.remove(path)
+
+
+    def test_upright_multi_letter_mi_in_pure_python_omml(self):
+        omml_str = latex_to_omml(r"\sin x", xsl=None)
+        omml_el = etree.fromstring(omml_str)
+        first_run = omml_el.find(f".//{{{M}}}r")
+        self.assertIsNotNone(first_run)
+        sty = first_run.find(f"{{{M}}}rPr/{{{M}}}sty")
+        self.assertIsNotNone(sty)
+        self.assertEqual(sty.get(f"{{{M}}}val"), "p")
+
+
+if __name__ == "__main__":
+    unittest.main()

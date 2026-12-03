@@ -1,8 +1,37 @@
-"""Unit tests for sanitize_latex helpers (no Word needed)."""
+"""Unit tests for sanitize_latex helpers and docx sanitization (no Word needed)."""
 
+import os
+import tempfile
 import unittest
+import zipfile
 
-from docx2mathtype.sanitize_latex import normalize_mid, split_cjk_formulas
+from lxml import etree
+
+from docx2mathtype.sanitize_latex import normalize_mid, sanitize, split_cjk_formulas
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+DOC = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{w}">
+  <w:body>{body}</w:body>
+</w:document>"""
+
+
+def _write_docx(body: str) -> str:
+    fd, path = tempfile.mkstemp(suffix=".docx")
+    os.close(fd)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+        )
+        z.writestr("word/document.xml", DOC.format(w=W, body=body))
+    return path
+
+
+def _para_texts(path: str) -> list[str]:
+    root = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+    return ["".join(t.text or "" for t in p.iter(f"{{{W}}}t")) for p in root.iter(f"{{{W}}}p")]
 
 
 class TestNormalizeMid(unittest.TestCase):
@@ -45,6 +74,65 @@ class TestSplitCjk(unittest.TestCase):
     def test_formula_without_cjk_untouched(self):
         text = r"$E = mc^2$"
         self.assertEqual(split_cjk_formulas(text), (text, 0))
+
+    def test_mid_formula_cjk_preserves_order(self):
+        text, n = split_cjk_formulas(r"$$x = 1, \quad \text{当且仅当} \quad y = 0$$")
+        self.assertEqual(text, "$x = 1,$ 当且仅当 $y = 0$")
+        self.assertEqual(n, 1)
+
+    def test_only_cjk_becomes_plain_text(self):
+        text, n = split_cjk_formulas(r"$\text{仅中文}$")
+        self.assertEqual(text, "仅中文")
+        self.assertEqual(n, 1)
+
+    def test_cjk_inside_cases_env_not_broken(self):
+        text = r"$$f(x) = \begin{cases} 1, & \text{若 } x > 0 \\ 0, & \text{否则} \end{cases}$$"
+        out, n = split_cjk_formulas(text)
+        self.assertEqual(out, text)
+        self.assertEqual(n, 0)
+
+
+class TestSanitizeDocx(unittest.TestCase):
+    def test_split_runs_and_prose_brackets_preserved(self):
+        body = (
+            '<w:p><w:r><w:t>参考文献［1］中的公式</w:t></w:r>'
+            '<w:r><w:t>$P(A </w:t></w:r>'
+            '<w:r><w:t>\\mid B)$</w:t></w:r>'
+            '<w:r><w:t>以及</w:t></w:r>'
+            '<w:r><w:t>＄\\text{速度}=v＄</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertIn("［1］", texts[0])
+            self.assertIn("$P(A | B)$", texts[0])
+            self.assertIn("速度 $=v$", texts[0])
+            self.assertEqual(rep["mid_normalized"], 1)
+            self.assertEqual(rep["cjk_out_of_formula"], 1)
+        finally:
+            os.remove(path)
+
+    def test_multiline_envs_strip_labels_unsupported_and_cjk_only_warning(self):
+        body = (
+            r'<w:p><w:r><w:t>$$\begin{split}a &amp;= b \\ &amp;= c\end{split}\label{eq:1}\nonumber$$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\begin{gather}x=1 \\ y=2\end{gather}$$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$\ce{H2O} + \SI{10}{\metre}$ $\newcommand{\R}{\mathbb{R}}$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\text{仅中文说明}$$</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertEqual(texts[0], r"$$\begin{matrix}a &= b \\ &= c\end{matrix}$$")
+            self.assertEqual(texts[1], r"$$\begin{matrix}x=1 \\ y=2\end{matrix}$$")
+            self.assertEqual(rep["cjk_only_formula"], 1)
+            cmds = {u["command"] for u in rep["unsupported_latex"]}
+            self.assertEqual(cmds, {r"\ce{}", r"\SI{}", r"\newcommand"})
+            self.assertTrue(any("unsupported LaTeX" in w for w in rep["warnings"]))
+            self.assertTrue(any("plain text" in w for w in rep["warnings"]))
+        finally:
+            os.remove(path)
 
 
 if __name__ == "__main__":

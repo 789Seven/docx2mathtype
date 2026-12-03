@@ -5,32 +5,37 @@ raw LaTeX text ``$...$`` / ``$$...$$`` / ``\\[...\\]``.  This script replaces
 those leftovers with native Word equations (OMML) so the document at least
 renders; it is a degraded fallback, not a MathType substitute.
 
-Pipeline: latex2mathml -> MathML -> MML2OMML.XSL (Microsoft Office) -> oMath.
+Pipeline: latex2mathml -> MathML -> MML2OMML.XSL (or pure-Python fallback) -> oMath.
 
 Usage:
     python -m docx2mathtype.fallback_omml document.docx [--json]
 
 Limitations:
-  * paragraphs are rebuilt from their text when needed, so character-level
-    formatting inside such paragraphs may be lost;
-  * equations inside table cells are left untouched.
+  * only contiguous text runs containing leftover LaTeX are rewritten; existing
+    MathType objects and unrelated run formatting are preserved;
+  * equations inside table cells are left untouched unless include_tables=True.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
-import zipfile
 
 from lxml import etree
 from latex2mathml.converter import convert as latex2mathml
 
-W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+from .io_utils import M_NS, W_NS, XML_SPACE, is_in_table, read_docx_items, write_docx_atomic
 
-EQ_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|\$(?!\$)([^$]+?)\$")
+W = W_NS
+M = M_NS
+
+EQ_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|(?<!\\)\$(?!\$)([^$]+?)(?<!\\)\$", re.S)
+
+_NARY_CHARS = {"\u2211", "\u222b", "\u220f", "\u22c2", "\u22c3"}
+_ACCENT_CHARS = {"^", "\u02c6", "\u0302", "~", "\u02dc", "\u0303", "\u00af", "\u02c9", "\u0304", "\u2192", "\u20d7", "\u02d9", "\u0307", "\u00a8", "\u0308"}
 
 
 def find_mml2omml_xsl() -> str:
@@ -49,92 +54,365 @@ def find_mml2omml_xsl() -> str:
         "MML2OMML.XSL not found; set the MML2OMML_XSL environment variable")
 
 
-def latex_to_omml(latex: str, xsl) -> str:
+def _load_mml2omml_xsl():
+    try:
+        return etree.XSLT(etree.parse(find_mml2omml_xsl()))
+    except FileNotFoundError:
+        return None
+
+
+def _m(tag: str) -> str:
+    return f"{{{M}}}{tag}"
+
+
+def _m_el(tag: str, *children, **attrs) -> etree._Element:
+    el = etree.Element(_m(tag), **attrs)
+    for ch in children:
+        if ch is not None:
+            el.append(ch)
+    return el
+
+
+def _local(el) -> str:
+    return etree.QName(el).localname
+
+
+def _element_text(el) -> str:
+    return "".join(el.itertext()).strip()
+
+
+def _omml_run(text: str, normal: bool = False) -> etree._Element:
+    r = etree.Element(_m("r"))
+    if normal:
+        rpr = etree.SubElement(r, _m("rPr"))
+        etree.SubElement(rpr, _m("sty"), {_m("val"): "p"})
+    t = etree.SubElement(r, _m("t"))
+    t.set(XML_SPACE, "preserve")
+    t.text = text
+    return r
+
+
+def _convert_mml_children(el, container: etree._Element) -> None:
+    tag = _local(el)
+    kids = list(el)
+
+    if tag in ("math", "mrow", "mstyle", "mpadded", "semantics", "mtd"):
+        for c in kids:
+            _convert_mml_children(c, container)
+        return
+
+    if tag in ("mi", "mn", "mo", "mtext"):
+        txt = (el.text or "")
+        if txt == "" and not kids:
+            return
+        if txt == "" and kids:
+            for c in kids:
+                _convert_mml_children(c, container)
+            return
+        stripped = txt.strip()
+        is_upright = (tag == "mtext") or (
+            tag == "mi" and len(stripped) > 1 and stripped.isalpha()
+        )
+        container.append(_omml_run(txt, normal=is_upright))
+        return
+
+    if tag == "mspace":
+        container.append(_omml_run(" ", normal=True))
+        return
+
+    if tag == "mfrac" and len(kids) == 2:
+        f = _m_el("f")
+        num = etree.SubElement(f, _m("num"))
+        den = etree.SubElement(f, _m("den"))
+        _convert_mml_children(kids[0], num)
+        _convert_mml_children(kids[1], den)
+        container.append(f)
+        return
+
+    if tag == "msqrt":
+        rad = _m_el("rad")
+        rpr = etree.SubElement(rad, _m("radPr"))
+        etree.SubElement(rpr, _m("degHide"), {_m("val"): "1"})
+        etree.SubElement(rad, _m("deg"))
+        e = etree.SubElement(rad, _m("e"))
+        for c in kids:
+            _convert_mml_children(c, e)
+        container.append(rad)
+        return
+
+    if tag == "mroot" and len(kids) == 2:
+        rad = _m_el("rad")
+        deg = etree.SubElement(rad, _m("deg"))
+        e = etree.SubElement(rad, _m("e"))
+        _convert_mml_children(kids[1], deg)
+        _convert_mml_children(kids[0], e)
+        container.append(rad)
+        return
+
+    if tag == "msup" and len(kids) == 2:
+        ssup = _m_el("sSup")
+        e = etree.SubElement(ssup, _m("e"))
+        sup = etree.SubElement(ssup, _m("sup"))
+        _convert_mml_children(kids[0], e)
+        _convert_mml_children(kids[1], sup)
+        container.append(ssup)
+        return
+
+    if tag == "msub" and len(kids) == 2:
+        ssub = _m_el("sSub")
+        e = etree.SubElement(ssub, _m("e"))
+        sub = etree.SubElement(ssub, _m("sub"))
+        _convert_mml_children(kids[0], e)
+        _convert_mml_children(kids[1], sub)
+        container.append(ssub)
+        return
+
+    if tag in ("msubsup", "munderover") and len(kids) == 3:
+        base_txt = _element_text(kids[0])
+        if base_txt in _NARY_CHARS:
+            nary = _m_el("nary")
+            npr = etree.SubElement(nary, _m("naryPr"))
+            etree.SubElement(npr, _m("chr"), {_m("val"): base_txt})
+            sub = etree.SubElement(nary, _m("sub"))
+            sup = etree.SubElement(nary, _m("sup"))
+            etree.SubElement(nary, _m("e"))
+            _convert_mml_children(kids[1], sub)
+            _convert_mml_children(kids[2], sup)
+            container.append(nary)
+            return
+        ssubsup = _m_el("sSubSup")
+        e = etree.SubElement(ssubsup, _m("e"))
+        sub = etree.SubElement(ssubsup, _m("sub"))
+        sup = etree.SubElement(ssubsup, _m("sup"))
+        _convert_mml_children(kids[0], e)
+        _convert_mml_children(kids[1], sub)
+        _convert_mml_children(kids[2], sup)
+        container.append(ssubsup)
+        return
+
+    if tag == "munder" and len(kids) == 2:
+        base_txt = _element_text(kids[0])
+        if base_txt in _NARY_CHARS:
+            nary = _m_el("nary")
+            npr = etree.SubElement(nary, _m("naryPr"))
+            etree.SubElement(npr, _m("chr"), {_m("val"): base_txt})
+            sub = etree.SubElement(nary, _m("sub"))
+            etree.SubElement(nary, _m("sup"))
+            etree.SubElement(nary, _m("e"))
+            _convert_mml_children(kids[1], sub)
+            container.append(nary)
+            return
+        lim = _m_el("limLow")
+        e = etree.SubElement(lim, _m("e"))
+        lo = etree.SubElement(lim, _m("lim"))
+        _convert_mml_children(kids[0], e)
+        _convert_mml_children(kids[1], lo)
+        container.append(lim)
+        return
+
+    if tag == "mover" and len(kids) == 2:
+        base_txt = _element_text(kids[0])
+        over_txt = _element_text(kids[1])
+        if base_txt in _NARY_CHARS:
+            nary = _m_el("nary")
+            npr = etree.SubElement(nary, _m("naryPr"))
+            etree.SubElement(npr, _m("chr"), {_m("val"): base_txt})
+            etree.SubElement(nary, _m("sub"))
+            sup = etree.SubElement(nary, _m("sup"))
+            etree.SubElement(nary, _m("e"))
+            _convert_mml_children(kids[1], sup)
+            container.append(nary)
+            return
+        if over_txt in _ACCENT_CHARS:
+            acc = _m_el("acc")
+            apr = etree.SubElement(acc, _m("accPr"))
+            etree.SubElement(apr, _m("chr"), {_m("val"): over_txt})
+            e = etree.SubElement(acc, _m("e"))
+            _convert_mml_children(kids[0], e)
+            container.append(acc)
+            return
+        lim = _m_el("limUpp")
+        e = etree.SubElement(lim, _m("e"))
+        hi = etree.SubElement(lim, _m("lim"))
+        _convert_mml_children(kids[0], e)
+        _convert_mml_children(kids[1], hi)
+        container.append(lim)
+        return
+
+    if tag == "mfenced":
+        d = _m_el("d")
+        dpr = etree.SubElement(d, _m("dPr"))
+        etree.SubElement(dpr, _m("begChr"), {_m("val"): el.get("open", "(")})
+        etree.SubElement(dpr, _m("endChr"), {_m("val"): el.get("close", ")")})
+        e = etree.SubElement(d, _m("e"))
+        for c in kids:
+            _convert_mml_children(c, e)
+        container.append(d)
+        return
+
+    if tag == "mtable":
+        mat = _m_el("m")
+        for tr in kids:
+            if _local(tr) != "mtr":
+                continue
+            mr = etree.SubElement(mat, _m("mr"))
+            for td in tr:
+                if _local(td) != "mtd":
+                    continue
+                mc = etree.SubElement(mr, _m("mc"))
+                e = etree.SubElement(mc, _m("e"))
+                _convert_mml_children(td, e)
+        container.append(mat)
+        return
+
+    if tag == "mphantom":
+        phant = _m_el("phant")
+        e = etree.SubElement(phant, _m("e"))
+        for c in kids:
+            _convert_mml_children(c, e)
+        container.append(phant)
+        return
+
+    for c in kids:
+        _convert_mml_children(c, container)
+
+
+def mathml_to_omml(mml_el: etree._Element) -> etree._Element:
+    """Pure-Python MathML -> OMML (<m:oMath>) fallback converter."""
+    omath = etree.Element(_m("oMath"), nsmap={"m": M, "w": W})
+    _convert_mml_children(mml_el, omath)
+    return omath
+
+
+def latex_to_omml(latex: str, xsl=None) -> str:
     mml = latex2mathml(latex)
-    result = xsl(etree.fromstring(mml.encode("utf-8")))
-    return etree.tostring(result.getroot(), encoding="unicode")
+    mml_root = etree.fromstring(mml.encode("utf-8"))
+    if xsl is not None:
+        result = xsl(mml_root)
+        return etree.tostring(result.getroot(), encoding="unicode")
+    return etree.tostring(mathml_to_omml(mml_root), encoding="unicode")
+
+
+def _is_pure_text_run(el) -> bool:
+    """True if ``el`` is a <w:r> holding only text/tabs (no objects, fields)."""
+    if el.tag != f"{{{W}}}r":
+        return False
+    allowed = {f"{{{W}}}rPr", f"{{{W}}}t", f"{{{W}}}tab"}
+    for child in el:
+        if child.tag not in allowed:
+            return False
+    return el.find(f"{{{W}}}t") is not None
 
 
 class _Builder:
-    def __init__(self, xsl, include_tables: bool = False):
+    def __init__(self, xsl=None, include_tables: bool = False):
         self.xsl = xsl
         self.include_tables = include_tables
         self.inline = 0
         self.display = 0
         self.rebuilt = 0
 
-    def text_run(self, text: str):
-        r = etree.Element("{%s}r" % W)
-        t = etree.SubElement(r, "{%s}t" % W)
-        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-        t.text = text
+    def text_run(self, text: str, rpr=None):
+        r = etree.Element(f"{{{W}}}r")
+        if rpr is not None:
+            r.append(copy.deepcopy(rpr))
+        parts = text.split("\t")
+        for i, part in enumerate(parts):
+            if i:
+                etree.SubElement(r, f"{{{W}}}tab")
+            if part:
+                t = etree.SubElement(r, f"{{{W}}}t")
+                t.set(XML_SPACE, "preserve")
+                t.text = part
         return r
 
+    def _run_text(self, r) -> str:
+        parts = []
+        for child in r:
+            if child.tag == f"{{{W}}}t":
+                parts.append(child.text or "")
+            elif child.tag == f"{{{W}}}tab":
+                parts.append("\t")
+        return "".join(parts)
+
     def build_paragraph(self, para) -> bool:
-        anchor = para.getparent()
-        if not self.include_tables:
-            while anchor is not None:
-                if anchor.tag == "{%s}tc" % W:
-                    return False
-                anchor = anchor.getparent()
-        texts = para.findall(".//{%s}t" % W)
-        if not texts:
-            return False
-        full = "".join(t.text or "" for t in texts)
-        if "$" not in full and "\\[" not in full:
-            return False
-        matches = list(EQ_RE.finditer(full))
-        if not matches:
+        if not self.include_tables and is_in_table(para):
             return False
 
-        # remove existing runs, rebuild from plain text + OMML
+        # Partition children into contiguous groups of pure text runs so
+        # existing <w:object>, fields, or <m:oMath> are never disturbed.
+        groups: list[list[etree._Element]] = []
+        current: list[etree._Element] = []
         for child in list(para):
-            if child.tag == "{%s}pPr" % W:
-                continue
-            para.remove(child)
-        pos = 0
-        for m in matches:
-            before = full[pos:m.start()]
-            if before:
-                para.append(self.text_run(before))
-            display = m.group(1) is not None or m.group(2) is not None
-            tex = (m.group(1) or m.group(2) or m.group(3)).strip()
-            try:
-                omml = latex_to_omml(tex, self.xsl)
-                eq = etree.fromstring(omml)
-            except Exception:
-                para.append(self.text_run(m.group(0)))
-                pos = m.end()
-                continue
-            if display:
-                wrapper = etree.Element("{%s}oMathPara" % M)
-                wrapper.append(eq)
-                para.append(wrapper)
-                self.display += 1
+            if _is_pure_text_run(child):
+                current.append(child)
             else:
-                para.append(eq)
-                self.inline += 1
-            pos = m.end()
-        tail = full[pos:]
-        if tail:
-            para.append(self.text_run(tail))
-        self.rebuilt += 1
-        return True
+                if current:
+                    groups.append(current)
+                    current = []
+        if current:
+            groups.append(current)
+
+        para_changed = False
+        for runs in groups:
+            full = "".join(self._run_text(r) for r in runs)
+            if "$" not in full and "\\[" not in full:
+                continue
+            matches = list(EQ_RE.finditer(full))
+            if not matches:
+                continue
+
+            anchor = runs[0]
+            base_rpr = anchor.find(f"{{{W}}}rPr")
+            new_nodes: list[etree._Element] = []
+            pos = 0
+            for m in matches:
+                before = full[pos:m.start()]
+                if before:
+                    new_nodes.append(self.text_run(before, base_rpr))
+                display = m.group(1) is not None or m.group(2) is not None
+                tex = (m.group(1) or m.group(2) or m.group(3)).strip()
+                try:
+                    omml = latex_to_omml(tex, self.xsl)
+                    eq = etree.fromstring(omml)
+                except Exception:
+                    new_nodes.append(self.text_run(m.group(0), base_rpr))
+                    pos = m.end()
+                    continue
+                if display:
+                    wrapper = etree.Element(f"{{{M}}}oMathPara")
+                    wrapper.append(eq)
+                    new_nodes.append(wrapper)
+                    self.display += 1
+                else:
+                    new_nodes.append(eq)
+                    self.inline += 1
+                pos = m.end()
+            tail = full[pos:]
+            if tail:
+                new_nodes.append(self.text_run(tail, base_rpr))
+
+            for node in new_nodes:
+                anchor.addprevious(node)
+            for r in runs:
+                para.remove(r)
+            para_changed = True
+
+        if para_changed:
+            self.rebuilt += 1
+        return para_changed
 
 
 def fallback(docx: str, include_tables: bool = False) -> dict:
-    xsl = etree.XSLT(etree.parse(find_mml2omml_xsl()))
-    with zipfile.ZipFile(docx) as zin:
-        items = {n: zin.read(n) for n in zin.namelist()}
+    xsl = _load_mml2omml_xsl()
+    items = read_docx_items(docx)
     root = etree.fromstring(items["word/document.xml"])
     builder = _Builder(xsl, include_tables=include_tables)
-    for para in root.findall(".//{%s}p" % W):
+    for para in root.findall(f".//{{{W}}}p"):
         builder.build_paragraph(para)
     items["word/document.xml"] = etree.tostring(
         root, xml_declaration=True, encoding="UTF-8", standalone=True)
-    with zipfile.ZipFile(docx, "w", zipfile.ZIP_DEFLATED) as zout:
-        for name, data in items.items():
-            zout.writestr(name, data)
+    write_docx_atomic(docx, items)
     return {
         "fallback_inline": builder.inline,
         "fallback_display": builder.display,

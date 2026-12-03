@@ -4,6 +4,7 @@ Checks:
   * MathType objects exist (``<w:object`` with ``Equation.DSMT4``);
   * no Word built-in equations remain (``m:oMath`` == 0), unless allowed;
   * no LaTeX text markers remain (``$...$`` / ``\\[...\\]``) in text nodes;
+  * no MathType WMF/EMF previews contain red error text (false positives);
   * number fields are consecutive when numbering was rebuilt.
 
 Usage:
@@ -14,25 +15,61 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
-import zipfile
+import struct
+
+from lxml import etree
+
+from .io_utils import W_NS, read_docx_items
+
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+O_NS = "urn:schemas-microsoft-com:office:office"
+V_NS = "urn:schemas-microsoft-com:vml"
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 
 def read_xml(docx: str) -> str:
-    with zipfile.ZipFile(docx) as z:
-        return z.read("word/document.xml").decode("utf-8")
+    return read_docx_items(docx)["word/document.xml"].decode("utf-8")
 
 
 def text_nodes(xml: str) -> list[str]:
     return re.findall(r"<w:t[^>]*>([^<]*)</w:t>", xml)
 
 
+_FALLBACK_RE = re.compile(
+    r"<(?:[A-Za-z_][\w.-]*:)?Fallback\b[^>]*>.*?</(?:[A-Za-z_][\w.-]*:)?Fallback>",
+    re.S,
+)
+_OMATH_RE = re.compile(r"<(?:[A-Za-z_][\w.-]*:)?oMath(?=[ >/])")
+
+
+def paragraph_texts(xml: str) -> list[str]:
+    """Concatenate <w:t> text per paragraph, excluding Fallback subtrees."""
+    cleaned = _FALLBACK_RE.sub("", xml)
+    root = etree.fromstring(cleaned.encode("utf-8"))
+    out: list[str] = []
+    for p in root.iter(f"{{{W_NS}}}p"):
+        txt = "".join(t.text or "" for t in p.iter(f"{{{W_NS}}}t"))
+        if txt:
+            out.append(txt)
+    return out
+
+
+_DISPLAY_DOLLAR_RE = re.compile(r"\$\$[^$]+\$\$", re.S)
+_DISPLAY_BRACKET_RE = re.compile(r"\\\[.+?\\\]", re.S)
+_INLINE_DOLLAR_RE = re.compile(r"(?<!\\)\$(?!\$)[^$]+?(?<!\\)\$", re.S)
+
+
 def count_latex_markers(xml: str) -> int:
     n = 0
-    for text in text_nodes(xml):
-        n += len(re.findall(r"\$\$[^$]+\$\$", text))
-        n += len(re.findall(r"\\\[[^\]]+\\\]", text))
-        n += len(re.findall(r"\$(?!\$)[^$]+\$", text))
+    for text in paragraph_texts(xml):
+        dd = _DISPLAY_DOLLAR_RE.findall(text)
+        n += len(dd)
+        text_no_dd = _DISPLAY_DOLLAR_RE.sub("", text)
+        n += len(_DISPLAY_BRACKET_RE.findall(text_no_dd))
+        n += len(_INLINE_DOLLAR_RE.findall(text_no_dd))
     return n
 
 
@@ -43,7 +80,7 @@ LATEX_RESIDUE_RE = re.compile(
 def count_latex_residue(xml: str) -> int:
     """LaTeX commands left in visible text (failed MathType conversion)."""
     n = 0
-    for text in text_nodes(xml):
+    for text in paragraph_texts(xml):
         n += len(LATEX_RESIDUE_RE.findall(text))
     return n
 
@@ -58,15 +95,11 @@ def number_values(xml: str) -> list[int]:
     return values
 
 
-W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-
-
 def text_equation_numbers(xml: str) -> list[str]:
     """Numbers written as plain text at the end of equation paragraphs.
 
     Supports both continuous (``1``) and chapter-based (``2-1``) labels.
     """
-    from lxml import etree
     root = etree.fromstring(xml.encode("utf-8"))
     nums = []
     for p in root.iter("{%s}p" % W_NS):
@@ -144,18 +177,139 @@ def cross_reference_report(xml: str) -> dict:
     }
 
 
+def _is_red_rgb(r: int, g: int, b: int) -> bool:
+    return r >= 180 and g <= 60 and b <= 60
+
+
+def inspect_wmf_red_text(data: bytes) -> list[str]:
+    """Detect red META_SETTEXTCOLOR text draws in a WMF metafile."""
+    if len(data) < 22:
+        return []
+    off = 22 if data[:4] == b"\xd7\xcd\xc6\x9a" else 0
+    if off + 18 > len(data):
+        return []
+    _hdr_type, hdr_size, _ver = struct.unpack_from("<HHH", data, off)
+    if hdr_size < 9:
+        return []
+    pos = off + hdr_size * 2
+    is_red = False
+    fragments: list[str] = []
+    while pos + 6 <= len(data):
+        rsize, rfunc = struct.unpack_from("<IH", data, pos)
+        if rsize < 3 or pos + rsize * 2 > len(data):
+            break
+        if rfunc == 0:
+            break
+        if rfunc == 0x0209 and pos + 10 <= len(data):  # META_SETTEXTCOLOR
+            r, g, b, _ = struct.unpack_from("<BBBB", data, pos + 6)
+            is_red = _is_red_rgb(r, g, b)
+        elif is_red and rfunc == 0x0a32 and pos + 14 <= len(data):  # META_EXTTEXTOUT
+            _y, _x, count, opts = struct.unpack_from("<hhHH", data, pos + 6)
+            text_off = pos + 14 + (8 if (opts & 0x0006) else 0)
+            if count > 0 and text_off + count <= pos + rsize * 2:
+                txt = data[text_off:text_off + count].decode("cp1252", errors="replace")
+                txt = txt.replace("\x00", "").strip()
+                fragments.append(txt or "<red>")
+            else:
+                fragments.append("<red>")
+        elif is_red and rfunc == 0x0521 and pos + 8 <= len(data):  # META_TEXTOUT
+            count = struct.unpack_from("<H", data, pos + 6)[0]
+            if count > 0 and pos + 8 + count <= pos + rsize * 2:
+                txt = data[pos + 8:pos + 8 + count].decode("cp1252", errors="replace")
+                txt = txt.replace("\x00", "").strip()
+                fragments.append(txt or "<red>")
+            else:
+                fragments.append("<red>")
+        pos += rsize * 2
+    return fragments
+
+
+def inspect_emf_red_text(data: bytes) -> list[str]:
+    """Detect red EMR_SETTEXTCOLOR text draws in an EMF metafile."""
+    if len(data) < 44 or data[40:44] != b" EMF":
+        return []
+    pos = 0
+    is_red = False
+    fragments: list[str] = []
+    while pos + 8 <= len(data):
+        rec_type, rec_size = struct.unpack_from("<II", data, pos)
+        if rec_size < 8 or pos + rec_size > len(data):
+            break
+        if rec_type == 14:  # EMR_EOF
+            break
+        if rec_type == 24 and pos + 12 <= len(data):  # EMR_SETTEXTCOLOR
+            r, g, b, _ = struct.unpack_from("<BBBB", data, pos + 8)
+            is_red = _is_red_rgb(r, g, b)
+        elif is_red and rec_type in (83, 84):  # EMR_EXTTEXTOUTA / W
+            fragments.append("<red-emf>")
+        pos += rec_size
+    return fragments
+
+
+def _resolve_word_target(target: str) -> str:
+    target = target.lstrip("/")
+    if target.startswith("word/"):
+        return posixpath.normpath(target)
+    return posixpath.normpath(posixpath.join("word", target))
+
+
+def red_error_objects_report(items: dict[str, bytes]) -> dict:
+    """Scan MathType OLE preview images (WMF/EMF) for red error text."""
+    doc_bytes = items.get("word/document.xml")
+    if not doc_bytes:
+        return {"count": 0, "details": []}
+    rels_bytes = items.get("word/_rels/document.xml.rels")
+    rid_to_target: dict[str, str] = {}
+    if rels_bytes:
+        rels_root = etree.fromstring(rels_bytes)
+        for rel in rels_root.iter(f"{{{REL_NS}}}Relationship"):
+            rid = rel.get("Id")
+            target = rel.get("Target")
+            if rid and target:
+                rid_to_target[rid] = _resolve_word_target(target)
+
+    doc_root = etree.fromstring(doc_bytes)
+    details: list[dict] = []
+    for obj in doc_root.iter(f"{{{W_NS}}}object"):
+        ole = obj.find(f".//{{{O_NS}}}OLEObject")
+        if ole is None:
+            continue
+        progid = ole.get("ProgID", "")
+        if progid not in ("Equation.DSMT4", "Equation.DSMT6"):
+            continue
+        img = obj.find(f".//{{{V_NS}}}imagedata")
+        if img is None:
+            continue
+        rid = img.get(f"{{{R_NS}}}id")
+        if not rid:
+            continue
+        media_path = rid_to_target.get(rid)
+        if not media_path or media_path not in items:
+            continue
+        lower = media_path.lower()
+        data = items[media_path]
+        if lower.endswith(".wmf"):
+            frags = inspect_wmf_red_text(data)
+        elif lower.endswith(".emf"):
+            frags = inspect_emf_red_text(data)
+        else:
+            frags = []
+        if frags:
+            details.append({"media": media_path, "text": "".join(frags)[:120]})
+    return {"count": len(details), "details": details[:20]}
+
+
 def count_omath_outside_fallback(xml: str) -> tuple[int, int]:
     """OMML equations in the body vs. kept as mc:Fallback copies."""
-    fallback = len(re.findall(r"<m:oMath[ >/]",
-                              "".join(re.findall(r"<mc:Fallback>.*?</mc:Fallback>",
-                                                 xml, flags=re.S))))
-    cleaned = re.sub(r"<mc:Fallback>.*?</mc:Fallback>", "", xml, flags=re.S)
-    body = len(re.findall(r"<m:oMath[ >/]", cleaned))
+    fallback = len(_OMATH_RE.findall("".join(_FALLBACK_RE.findall(xml))))
+    cleaned = _FALLBACK_RE.sub("", xml)
+    body = len(_OMATH_RE.findall(cleaned))
     return body, fallback
 
 
 def validate(docx: str, allow_omath: bool = False) -> dict:
-    xml = read_xml(docx)
+    items = read_docx_items(docx)
+    xml = items["word/document.xml"].decode("utf-8")
     ole_objects = xml.count("<w:object")
     mathtype_objects = (xml.count('ProgID="Equation.DSMT4"')
                         + xml.count('ProgID="Equation.DSMT6"'))
@@ -166,6 +320,7 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
     numbers = number_values(xml)
     text_numbers = text_equation_numbers(xml)
     cross_refs = cross_reference_report(xml)
+    red_errors = red_error_objects_report(items)
 
     errors = []
     warnings = []
@@ -184,6 +339,14 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
     if residue > 0:
         errors.append(f"{residue} LaTeX command(s) left in visible text "
                       f"(failed conversions)")
+    if red_errors["count"] > 0:
+        samples = ", ".join(
+            (d["text"] or d["media"]) for d in red_errors["details"][:3]
+        )
+        errors.append(
+            f"{red_errors['count']} MathType object(s) contain red error text "
+            f"(unrecognized LaTeX): {samples}"
+        )
     if numbers and numbers != list(range(1, len(numbers) + 1)):
         errors.append(f"equation numbers not sequential: {numbers}")
     errors.extend(check_text_numbers(text_numbers))
@@ -205,6 +368,8 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
         "fallback_omath": fallback_omath,
         "latex_markers_left": markers,
         "latex_residue": residue,
+        "red_error_objects": red_errors["count"],
+        "red_error_details": red_errors["details"],
         "number_fields": fields,
         "numbers": numbers,
         "text_numbers": text_numbers,

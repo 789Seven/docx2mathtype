@@ -9,9 +9,13 @@ description = "Convert equations in Word documents (OMML or LaTeX text) into rea
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
-dependencies = ["python-docx>=1.0", "lxml>=4.9", "latex2mathml>=3.0", "omml-converter>=0.1.0"]
+dependencies = ["lxml>=4.9", "latex2mathml>=3.0", "omml-converter>=0.1.0"]
+
+[project.optional-dependencies]
+examples = ["python-docx>=1.0"]
 
 [project.scripts]
+docx2mt = "docx2mathtype.cli:main"
 docx2mt-omml = "docx2mathtype.omml2tex:main"
 docx2mt-offline = "docx2mathtype.offline:main"
 docx2mt-sanitize = "docx2mathtype.sanitize_latex:main"

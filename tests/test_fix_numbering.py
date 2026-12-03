@@ -13,7 +13,7 @@ import zipfile
 
 from lxml import etree
 
-from docx2mathtype.fix_numbering import fix, para_text
+from docx2mathtype.fix_numbering import ensure_number_tabs, fix, page_tab_stops, para_text
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
@@ -39,7 +39,7 @@ def _num(text):
 
 
 def _omath(text):
-    return (f'<m:oMath><m:r><m:t>{text}</m:t></m:r></m:oMath>')
+    return f'<m:oMath><m:r><m:t>{text}</m:t></m:r></m:oMath>'
 
 
 def _write_docx(body):
@@ -80,6 +80,36 @@ class TestFixNumbering(unittest.TestCase):
             paras = root.findall(".//{%s}p" % W)
             self.assertEqual(len(paras), 1)
             self.assertIn("(1)", para_text(paras[0]))
+        finally:
+            os.remove(path)
+
+    def test_dynamic_tab_stops_from_sectpr(self):
+        body = (
+            _p(_obj() + '<w:r><w:t>(1)</w:t></w:r>')
+            + '<w:sectPr><w:pgSz w:w="12240"/><w:pgMar w:left="1440" w:right="1440"/>'
+              '<w:cols w:num="2" w:space="720"/></w:sectPr>'
+        )
+        path = _write_docx(body)
+        try:
+            root = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            self.assertEqual(page_tab_stops(root), (2160, 4320))
+            rep = ensure_number_tabs(path)
+            self.assertEqual(rep["tabs_added"], 1)
+            out = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            tabs = out.findall(f".//{{{W}}}tabs/{{{W}}}tab")
+            self.assertEqual([(t.get(f"{{{W}}}val"), t.get(f"{{{W}}}pos")) for t in tabs],
+                             [("center", "2160"), ("right", "4320")])
+        finally:
+            os.remove(path)
+
+    def test_inline_prose_ending_with_paren_number_skipped(self):
+        body = _p('<w:r><w:t>考虑条件 </w:t></w:r>' + _obj() + '<w:r><w:t> 见条目 (1)</w:t></w:r>')
+        path = _write_docx(body)
+        try:
+            rep = ensure_number_tabs(path)
+            self.assertEqual(rep["tabs_added"], 0)
+            out = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            self.assertEqual(len(out.findall(f".//{{{W}}}tabs")), 0)
         finally:
             os.remove(path)
 
