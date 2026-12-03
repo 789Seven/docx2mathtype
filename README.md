@@ -81,7 +81,7 @@
 ## 环境
 
 - **Word 路径**：Windows + Microsoft Word + MathType 7（Word 加载项提供 `MTCommand_TeXToggle`）。
-- **离线路径**：Python ≥ 3.9，`latex2mathml`、`omml-converter`（`pip install -e .` 自动安装）。
+- **离线路径**：Python ≥ 3.12，`latex2mathml`、`omml-converter`（`pip install -e .` 自动安装）。
 - OMML→LaTeX 需要 Office 自带的 `OMML2MML.XSL`（自动查找，可用 `OMML2MML_XSL` 指定）。
 
 > MathType 为商业软件，本仓库不包含、不分发。

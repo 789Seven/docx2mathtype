@@ -79,7 +79,7 @@ input .docx
 ## Requirements
 
 - **Word path**: Windows + Microsoft Word + MathType 7 (the Word add-in providing `MTCommand_TeXToggle`).
-- **Offline path**: Python ≥ 3.9 with `latex2mathml` and `omml-converter` (installed by `pip install -e .`).
+- **Offline path**: Python ≥ 3.12 with `latex2mathml` and `omml-converter` (installed by `pip install -e .`).
 - OMML → LaTeX uses Microsoft Office's `OMML2MML.XSL` (auto-detected; override with `OMML2MML_XSL`).
 
 > MathType is commercial software. This repository does not include or distribute it.

@@ -11,7 +11,7 @@ Operate on an existing .docx. Do not rebuild the document from Markdown.
 
 1. Word path: Windows + Microsoft Word + MathType 7 (Word add-in providing
    `MTCommand_TeXToggle` / `MTCommand_InsertEqnNum`).
-2. Offline path: Python ≥ 3.9 with `latex2mathml`, `omml-converter` (installed
+2. Offline path: Python ≥ 3.12 with `latex2mathml`, `omml-converter` (installed
    by `pip install -e .`); no Word/MathType needed.
 3. No Word window is open before any step that starts Word
    (`Get-Process WINWORD` must be empty).
