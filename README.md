@@ -11,7 +11,17 @@
 >
 > Claude Code / Codex 等使用不同的 skills 目录时，替换目标路径即可；项目以已有 Word 文档为输入，不重建文档。
 
-把 **Word 文档里的公式**转换为真正的 **MathType 对象**（`Equation.DSMT4`），支持 LaTeX 文本、Word 自带公式（OMML）、行内/显示公式、表格内公式，以及保留编号、单章重编号、多章自动编号和去掉编号。
+`docx2mathtype` 是一个把 **Word 文档中的 LaTeX 纯文本公式和 OMML 公式批量转换为 MathType 对象**（`Equation.DSMT4`）的命令行工具。它适合需要在投稿前统一公式格式的学术写作者，也适合在无 Word/MathType 的 CI 或 Linux 环境中处理表格内公式的工程流程。
+
+## 什么时候用它
+
+- **投稿前统一公式格式**：论文/报告里的公式仍是 `$...$` 纯文本或 Word 自带公式，期刊要求 MathType 对象。
+- **存量 Word 文档迁移**：不重建章节、图表、页眉页脚，只原位替换公式。
+- **长文档批量处理**：几百个公式、需要分块续跑，避免 Word 无响应。
+- **无 Word/MathType 的环境**：Linux 服务器或 CI 里用离线路径处理，包括表格内公式。
+- **编号与引用要对齐**：保留原编号、按章编号 `(2-1)`、或完全去编号，并同步正文 `式 (n)` 引用。
+
+**不适用**：图片/扫描版公式（需要 OCR）、PPTX（当前只处理 DOCX）、需要 MathType 原生交叉引用域的场景（当前是文本引用同步）。
 
 ## 痛点
 
@@ -238,6 +248,38 @@ PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存�
 4. 离线路径公式字号固定 10pt，略小于正文；部分结构（求和上下限）会退化为右侧上下标。
 5. OMML→LaTeX 为自研简化转换，复杂排版可能失真；转换后务必 `validate` + PDF 目检。
 6. 显示公式转换后可能被 MathType 拆成独立段落，用 `fix_numbering` 合并；宽公式编号可能掉行，`fix_numbering` 会清理重复 tab，但极端宽度仍需缩小公式或分式拆行。
+
+## FAQ
+
+### 需要安装 MathType 吗？
+
+Word 路径需要 Windows + Word + MathType 7；离线路径不需要，纯 Python 即可运行。
+
+### 支持 Linux / macOS 吗？
+
+离线路径跨平台（Python ≥ 3.12）；Word 路径仅 Windows（依赖 Word COM）。
+
+### 表格里的公式能处理吗？
+
+能。Word 路径会跳过表格并报告 `skipped_in_table`，随后运行 `offline.py` 补转表格内公式，不会影响已转换的正文对象。
+
+### 会把文档排版弄乱吗？
+
+不会重建文档：公式在原位置替换，正文、图表、页眉页脚保持不动。编号被 MathType 拆段时由 `fix_numbering` 合并；章节编号由 `renumber_chapters` 重写并同步 `式 (n)` 引用。
+
+### 和 MathType 自带的批量转换有什么区别？
+
+本工具面向已有 docx 批量处理，支持分块续跑、OMML 预转换、表格补转、离线路径和结构化校验；不需要逐篇手工点菜单，也不会在长文档上静默中断。
+
+### 支持 PPTX 吗？
+
+当前只处理 DOCX；PPTX 的 MathType 对象和编号机制不同，暂未覆盖。
+
+## 和其他方案的区别
+
+- **MathType 自带的 Convert Equations**：图形界面逐篇操作，长文档容易卡死；本工具批量、可续跑、可校验，且能处理 OMML 与表格。
+- **pandoc 等 Markdown 工具链**：适合从 Markdown 生成新文档；本工具面向已有 docx，原位替换，不动原有排版。
+- **同名项目 `markpolyak/docx-mathtype`**：它把 OMML 转成 Equation 3.0（MathType 6.8 可打开），依赖 LibreOffice/pandoc/xelatex；本项目生成 `Equation.DSMT4`（MathType 7），提供 Word 高质量路径 + 纯 Python 离线路径，并处理编号、引用、表格和校验。
 
 ## 设计取舍
 

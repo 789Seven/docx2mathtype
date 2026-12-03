@@ -11,7 +11,17 @@
 >
 > Adjust the target path for Claude Code, Codex, or other agents. The skill takes an existing Word document as input; it never rebuilds the document from Markdown.
 
-Convert equations **inside an existing Word document** into genuine **MathType objects** (`Equation.DSMT4`). Supports LaTeX text, Word built-in equations (OMML), inline and display formulas, table-cell formulas, keeping the original numbering, single-chapter renumbering, automatic multi-chapter numbering, and stripping numbering.
+`docx2mathtype` is a command-line tool that batch-converts **LaTeX text formulas and OMML equations inside an existing Word document** into genuine **MathType objects** (`Equation.DSMT4`). It is built for academic writers who must unify equation formatting before submission, and for engineering pipelines that need to handle table-cell formulas in CI or Linux environments without Word or MathType.
+
+## When to use it
+
+- **Unify equation format before submission**: the paper still contains `$...$` text or Word built-in equations, but the journal requires MathType objects.
+- **Migrate an existing Word document**: replace formulas in place without rebuilding chapters, figures, headers, or footers.
+- **Process long documents**: hundreds of equations, chunked snapshots, resume after an interruption.
+- **Work without Word/MathType**: use the offline path on a Linux server or CI, including table-cell formulas.
+- **Align numbering and references**: keep the original numbers, renumber by chapter `(2-1)`, or strip numbering, while updating in-text `式 (n)` references.
+
+**Not for**: image or scanned formulas (OCR), PPTX (DOCX only), or workflows that require MathType-native cross-reference fields (this project syncs textual references).
 
 ## Pain points
 
@@ -228,6 +238,38 @@ An OLE object in the PDF is drawn from MathType's cached metafile: a blank box m
 4. Offline formulas are fixed at 10 pt; some structures (sum limits) degrade to right-side scripts.
 5. OMML → LaTeX is a simplified in-house converter; always run `validate` and inspect the PDF.
 6. MathType may split display equations into their own paragraph; use `fix_numbering`. Wide equations can still push numbers to the next line — split or scale them.
+
+## FAQ
+
+### Do I need MathType installed?
+
+The Word path requires Windows + Word + MathType 7. The offline path needs neither — pure Python is enough.
+
+### Does it work on Linux or macOS?
+
+The offline path is cross-platform (Python ≥ 3.12). The Word path is Windows-only because it drives Word over COM.
+
+### Can it convert formulas inside table cells?
+
+Yes. The Word path skips tables and reports `skipped_in_table`; run `offline.py` afterwards to fill the table cells. It does not touch already-converted MathType objects.
+
+### Will it break my document layout?
+
+No. Formulas are replaced in place; body text, figures, headers, and footers are untouched. When MathType splits a number into its own paragraph, `fix_numbering` merges it back. `renumber_chapters` rewrites chapter numbers and updates `式 (n)` references.
+
+### How is it different from MathType's built-in Convert Equations?
+
+This tool is built for batch processing existing DOCX files: chunked resume, OMML pre-conversion, table-cell fill, an offline path, and structural validation. No clicking through menus document by document, and no silent stalls on long files.
+
+### Does it support PPTX?
+
+No. The current scope is DOCX; MathType objects and numbering in PPTX follow a different mechanism.
+
+## How it compares
+
+- **MathType's Convert Equations**: GUI-driven, one document at a time, prone to stalls on long files. This tool is batch-oriented, resumable, and validated, and it also handles OMML and table cells.
+- **pandoc and Markdown toolchains**: great for generating a new document from Markdown. This tool targets an existing DOCX and replaces formulas in place without touching the layout.
+- **The same-named `markpolyak/docx-mathtype`**: it converts OMML into Equation 3.0 (opened by MathType 6.8) and depends on LibreOffice/pandoc/xelatex. This project produces `Equation.DSMT4` (MathType 7), offers a high-quality Word path plus a pure-Python offline path, and covers numbering, references, tables, and validation.
 
 ## Design choices
 

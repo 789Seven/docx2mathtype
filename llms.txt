@@ -1,0 +1,65 @@
+# docx2mathtype
+
+> docx2mathtype converts equations inside an existing Word `.docx` into real MathType `Equation.DSMT4` objects. It handles LaTeX text (`$...$`, `$$...$$`, `\[...\]`), Word built-in OMML equations, inline and display formulas, and table-cell formulas. It supports keeping the original numbering, single-chapter renumbering, automatic multi-chapter numbering such as `(2-1)`, and stripping numbering, then validates the result.
+
+`docx2mathtype` 是一个把 Word 文档中的 LaTeX 纯文本公式和 OMML 公式批量转换为 MathType 对象（`Equation.DSMT4`）的命令行工具，适合投稿前统一公式格式的学术写作者，以及在无 Word/MathType 环境中处理表格内公式的 CI 流程。
+
+## When to use
+
+- The document contains `$...$` / `$$...$$` LaTeX text or Word OMML equations, and the target system requires MathType objects.
+- The document must keep its existing layout, figures, headers, and footers; formulas are replaced in place.
+- The document is long and needs chunked snapshots and resume (`-ChunkSize`, `-Resume`).
+- The environment has no Word or MathType (Linux, CI); use the pure-Python offline path.
+- Equation numbers must be kept, renumbered by chapter, or removed, with in-text `式 (n)` references updated.
+
+Not for: image/scanned formulas (OCR), PPTX, or MathType-native cross-reference fields.
+
+## Commands
+
+```bash
+# OMML -> LaTeX text (only if the document has Word equations)
+python -m docx2mathtype.omml2tex in.docx stage1.docx
+
+# Pre-sanitize unsupported LaTeX (aligned -> matrix, CJK out of formulas, \mid -> |)
+python -m docx2mathtype.sanitize_latex stage1.docx --json
+
+# Word + MathType path (Windows, close all Word windows first)
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 \
+  -InputPath stage1.docx -OutputPath out.docx
+
+# Merge numbers split by MathType and rebuild the right-aligned tab
+python -m docx2mathtype.fix_numbering out.docx --json
+
+# Fill table cells without Word/MathType
+python -m docx2mathtype.offline out.docx
+
+# Multi-chapter numbering (2-1, 3-1, ...) with reference sync
+python -m docx2mathtype.renumber_chapters out.docx --json
+
+# Validate objects, OMML/LaTeX residue, and numbering
+python -m docx2mathtype.validate out.docx --json
+```
+
+## Key files
+
+- `src/docx2mathtype/convert.ps1` — Word COM + MathType TeXToggle, in-place conversion.
+- `src/docx2mathtype/offline.py` — pure-Python LaTeX/OMML -> MathType OLE path; supports table cells.
+- `src/docx2mathtype/omml2tex.py` — OMML -> LaTeX text.
+- `src/docx2mathtype/sanitize_latex.py` — aligned -> matrix, CJK moved out, `\mid` -> `|`.
+- `src/docx2mathtype/fix_numbering.py` — merge split numbers, rebuild right-aligned tab.
+- `src/docx2mathtype/renumber_chapters.py` — chapter-based numbering and reference sync.
+- `src/docx2mathtype/validate.py` — structural validation.
+- `skill/SKILL.md` — agent workflow.
+
+## Limitations
+
+- The Word path is Windows-only; Word must be closed during conversion.
+- The Word path skips table cells; fill them with the offline path.
+- `aligned` becomes `matrix`; alignment semantics are lost.
+- Offline formulas use a fixed 10 pt size and may place sum/integral limits to the right.
+
+## Links
+
+- Repository: https://github.com/789Seven/docx2mathtype
+- README (Chinese): https://github.com/789Seven/docx2mathtype/blob/main/README.md
+- README (English): https://github.com/789Seven/docx2mathtype/blob/main/README.en.md
