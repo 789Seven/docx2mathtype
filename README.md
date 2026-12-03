@@ -261,7 +261,7 @@ python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('o
 
 `validate` 报告新增字段：
 
-- `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` 缓存预览图中的红色文本绘制记录（MathType 不识别 `\ce{}`、`\SI{}` 等命令时会建出 OLE 对象但内含红字），一旦大于 0 直接判定 `ok: false`，消除假阳性。
+- `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` 缓存预览图中的红色文本绘制记录（MathType 不识别 `\ce{}`、`\SI{}` 等命令时会建出 OLE 对象但内含红字），一旦大于 0 直接判定 `ok: false`，消除假阳性。已用真实 MathType 7 样本验证：`\ce{H2O}`、`\SI{10}{\metre}` 被准确检出，正常分式未误报。
 - `cross_references`：统计 `word_ref_fields`、`resolved` / `broken`（`broken_targets`）与 `mathtype_refs` / `gotobutton`；断链给 **warning**，转换后请按 `Ctrl+A → F9` 刷新。
 
 `sanitize_latex` 报告新增字段：`cjk_skipped_in_env`（环境内中文跳过数）、`cjk_only_formula`（纯中文显示式告警数）、`unsupported_latex`（转换前识别的不支持宏包/命令列表）。

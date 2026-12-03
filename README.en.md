@@ -251,7 +251,7 @@ python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('o
 
 Validation report highlights:
 
-- `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` preview images linked to MathType OLE objects for red text draws (MathType emits red error text for unrecognized commands such as `\ce{}` or `\SI{}`). Any hit fails validation (`ok: false`), eliminating false positives.
+- `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` preview images linked to MathType OLE objects for red text draws (MathType emits red error text for unrecognized commands such as `\ce{}` or `\SI{}`). Any hit fails validation (`ok: false`), eliminating false positives. Verified against real MathType 7 samples: `\ce{H2O}` and `\SI{10}{\metre}` are caught, while a normal fraction is not misreported.
 - `cross_references`: counts `word_ref_fields`, `resolved` / `broken` (`broken_targets`), and `mathtype_refs` / `gotobutton`. Broken references emit warnings; refresh with `Ctrl+A → F9` after conversion.
 
 `sanitize_latex` also reports `cjk_skipped_in_env`, `cjk_only_formula`, and `unsupported_latex`.
