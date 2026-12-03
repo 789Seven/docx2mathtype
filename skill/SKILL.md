@@ -1,0 +1,183 @@
+---
+name: docx2mathtype
+description: Convert equations inside an existing Word document into real MathType objects — either LaTeX text ($...$, $$...$$, \[...\]) or Word built-in equations (OMML) — with optional chapter-based numbering such as (3-1). Use when a .docx contains equations that must become MathType (theses, journal or technical-report submissions), when AI-generated docx equations are plain LaTeX text or Word's built-in editor output, or when an existing Word document must be migrated to MathType without rewriting it in Markdown.
+---
+
+# docx2mathtype workflow
+
+Operate on an existing .docx. Do not rebuild the document from Markdown.
+
+## Preconditions
+
+1. Word path: Windows + Microsoft Word + MathType 7 (Word add-in providing
+   `MTCommand_TeXToggle` / `MTCommand_InsertEqnNum`).
+2. Offline path: Python ≥ 3.9 with `latex2mathml`, `omml-converter` (installed
+   by `pip install -e .`); no Word/MathType needed.
+3. No Word window is open before any step that starts Word
+   (`Get-Process WINWORD` must be empty).
+
+## Steps
+
+### 0. Pre-sanitize unsupported LaTeX (recommended)
+
+```bash
+python -m docx2mathtype.sanitize_latex stage1.docx --json
+```
+
+Rewrites `\begin{aligned}...\end{aligned}` to `matrix` (MathType's TeX toggle
+cannot parse `aligned`; alignment is lost but the formula renders), moves
+Chinese `\text{中文}` out of the formula so MathType does not mis-encode CJK
+(`$\text{电压}=\frac{U}{I}$` → `电压 $=\frac{U}{I}$`; display formulas are
+demoted to inline so text and equation stay on one line), normalizes
+full-width `＄`, and replaces `\mid` with `|` (MathType renders `\mid` as a bar
+with an unbalanced trailing space). Report `cjk_out_of_formula` and
+`mid_normalized` in the JSON output.
+
+### 1. Inspect the input
+
+- LaTeX text formulas (`$...$`, `$$...$$`, `\[...\]`) → go to step 3.
+- Word built-in equations (`m:oMath`) → step 2 first.
+- Already-MathType objects → they are skipped automatically.
+
+### 2. OMML → LaTeX text (only if the document has Word equations)
+
+```bash
+python -m docx2mathtype.omml2tex in.docx stage1.docx
+```
+
+Expected JSON: `omml_total` = converted + failed; `failed` should be 0.
+If some fail, the equation stays as OMML; report them and let the user
+decide (they can convert those manually in Word → MathType → Convert Equations).
+
+### 3. LaTeX text → MathType (Word + MathType)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx
+```
+
+Expected: `{"ok":true, "converted":N, "failed":0}`. The script:
+- refuses to run if Word is already open;
+- converts `$$...$$` / `\[...\]` first, then `$...$`;
+- retries a failed inline formula once as a display equation;
+- kills only the Word instance it started.
+
+Long documents: `-ChunkSize 50` saves a snapshot every 50 paragraphs; if the
+run is interrupted, rerun with `-Resume` (progress files are
+`<OutputPath>.progress.docx/.json`).
+
+### 3b. Fallback for failed formulas (optional)
+
+```bash
+python -m docx2mathtype.fallback_omml out.docx --json
+```
+
+If `failed > 0`, leftover `$...$` / `\[...\]` fragments are replaced with
+Word's native OMML equations (degraded but readable). Check with
+`validate --allow-omath` afterwards.
+
+### 3c. Offline mode (no Word, no MathType)
+```bash
+python -m docx2mathtype.offline in.docx
+python -m docx2mathtype.validate in.docx --json
+```
+
+Pure Python: LaTeX text → OMML → MathType OLE (`omml-converter`), ProgID
+normalized to `Equation.DSMT4`. Table-cell formulas are converted too.
+Quality: fractions/matrices/cases render correctly, but the equation size is
+fixed at 10 pt (slightly smaller than body text) and sum/integral limits may
+sit to the right of the symbol. Use as a degraded/CI path, prefer the Word
+path for final typesetting.
+
+### 4a. Keep original numbering (default)
+
+```bash
+python -m docx2mathtype.fix_numbering out.docx --json
+```
+
+Merges number paragraphs that MathType pushed after display equations
+(`(1)`, `(2)`) back into the equation paragraph, removes stray dots, and
+rebuilds a right-aligned number tab (`tabs_added`) when the tab was lost.
+Paragraphs that still hold OMML are never merged (they are not number-only
+paragraphs) — this guards against three equations collapsing into one line.
+
+### 4b. Single-chapter renumbering (optional)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -RenumberChapter 3
+python -m docx2mathtype.postprocess out.docx 3 --json
+```
+
+Renumbers display equations only; inline formulas keep no number.
+`postprocess` turns MathType's `(1.1)` into `(3-1)`.
+
+### 4c. Strip numbering (optional)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -StripNumbering
+```
+
+Removes trailing number text from display-equation paragraphs (including
+number paragraphs pushed out by MathType) without adding new numbers.
+Inline formulas are unaffected.
+
+### 4d. Chapter-based numbering (multi-chapter documents)
+
+```bash
+python -m docx2mathtype.renumber_chapters out.docx --json
+```
+
+Scans level-1 headings (`2  系统建模`) and rewrites display-equation numbers
+as `(2-1)`, `(2-2)`, …; in-text references such as `式 (2)` are updated to
+the new labels. Only text changes — MathType objects and tabs stay intact.
+`convert.ps1 -RenumberChapter N` is the single-chapter variant (whole document
+becomes `(N-1)`, `(N-2)`, …).
+
+### 5. Validate
+
+```bash
+python -m docx2mathtype.validate out.docx --json
+```
+
+Acceptance:
+- `ok: true`
+- `mathtype_objects > 0` and equals the expected formula count
+- `word_omath == 0` (or `--allow-omath` if the user accepts leftovers)
+- `latex_markers_left == 0`
+- `numbers` consecutive when renumbering (field-based numbers)
+- `text_numbers` consecutive (continuous `1..N` or per-chapter `2-1, 2-2, …`)
+
+### 6. Visual check
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
+  -InputPath out.docx -OutputPath out.pdf
+```
+
+Confirm: MathType objects render, numbers right-aligned on the same line,
+inline formulas on the text baseline, no visible field codes. In the PDF an
+OLE object is drawn from MathType's cached metafile — a blank box means a
+broken cache, not a missing object. Also check equation size against body
+text and that multi-line formulas (matrix/cases) are not clipped.
+
+## Failure handling (short)
+
+- `Word is running` → close all Word windows, retry.
+- `RPC_E_CALL_REJECTED` → kill `WINWORD`/`MathType`, delete `~$*.docx`,
+  retry.
+- `object count mismatch; tex=...` → one formula did not convert; the script
+  retried as display; if it still fails, inspect that formula's TeX or convert
+  it manually.
+- Number moved to the next paragraph → run `fix_numbering`.
+- `word_omath > 0` → some OMML remained (omml2tex failed, or the equation
+  sits in a table cell). Run the offline path (`docx2mt-offline`) to fill
+  table cells; it only touches remaining text/OMML and keeps existing objects.
+
+## Do not
+
+- Do not open Word while `convert.ps1` / `export_pdf.ps1` run.
+- Do not expect the Word path to convert table cells (reported as
+  `skipped_in_table`); run the offline path afterwards for those.
+- Do not edit the intermediate files between steps unless you rerun validation.

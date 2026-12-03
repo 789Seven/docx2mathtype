@@ -1,0 +1,353 @@
+# convert.ps1 - turn LaTeX text formulas in a Word document into MathType objects.
+#
+# Input : an existing .docx containing LaTeX text formulas:
+#           $...$      inline
+#           $$...$$    display
+#           \[...\]    display
+#         (Word equations can be rewritten to LaTeX text first by omml2tex.py.)
+# Output: a new .docx where every formula is a real MathType object
+#         (Equation.DSMT4).  Original numbering text is kept by default;
+#         -RenumberChapter N rebuilds chapter-based number fields.
+#
+# Formulas inside table cells are skipped by default.  -IncludeTables is
+# experimental: MathType's TeX toggle may raise "数值超出范围" inside cells.
+# For table-cell formulas use the offline path (docx2mt-offline) instead.
+# Word is single-instance: close all Word windows before running.
+
+param(
+    [Parameter(Mandatory = $true)][string]$InputPath,
+    [Parameter(Mandatory = $true)][string]$OutputPath,
+    [int]$RenumberChapter = 0,
+    [switch]$StripNumbering,
+    [int]$ChunkSize = 50,
+    [switch]$Resume,
+    [switch]$IncludeTables,
+    [string]$ProgressPath = ""
+)
+
+$ErrorActionPreference = 'Stop'
+$startedAt = Get-Date
+$word = $null
+$doc = $null
+$nConv = 0
+$nFail = 0
+$nSkipTable = 0
+$nRenumber = 0
+$nStrip = 0
+$warnings = [System.Collections.Generic.List[string]]::new()
+$progressBase = if ($ProgressPath) { $ProgressPath } else { $OutputPath + '.progress' }
+$progressDoc = $progressBase + '.docx'
+$progressJson = $progressBase + '.json'
+$totalParas = 0
+$nextIndex = 0
+$resumed = [bool]$Resume
+$errors = [System.Collections.Generic.List[string]]::new()
+
+function Write-Result([bool]$ok, [string]$message) {
+    $payload = [ordered]@{
+        ok               = $ok
+        action           = 'convert'
+        input            = $InputPath
+        output           = $OutputPath
+        converted        = $nConv
+        failed           = $nFail
+        skipped_in_table = $nSkipTable
+        renumbered       = $nRenumber
+        stripped         = $nStrip
+        renumber_chapter = $RenumberChapter
+        resumed          = $resumed
+        chunk_size       = $ChunkSize
+        include_tables   = [bool]$IncludeTables
+        message          = $message
+        warnings         = @($warnings)
+        errors           = @($errors)
+    }
+    Write-Output ($payload | ConvertTo-Json -Depth 3 -Compress)
+}
+
+function Find-DollarIn([int]$from, [int]$to) {
+    if ($from -ge $to) { return -1 }
+    $rng = $doc.Range($from, $to)
+    $find = $rng.Find
+    $find.ClearFormatting()
+    $find.Text = '$'
+    $find.MatchWildcards = $false
+    $find.Forward = $true
+    $find.Wrap = 0
+    if ($find.Execute()) { return $rng.Start }
+    return -1
+}
+
+function Find-TextIn([string]$needle, [int]$from, [int]$to) {
+    if ($from -ge $to) { return -1 }
+    $rng = $doc.Range($from, $to)
+    $find = $rng.Find
+    $find.ClearFormatting()
+    $find.Text = $needle
+    $find.MatchWildcards = $false
+    $find.Forward = $true
+    $find.Wrap = 0
+    if ($find.Execute()) { return $rng.Start }
+    return -1
+}
+
+function Convert-Paragraph([int]$pi) {
+    $para = $doc.Paragraphs.Item($pi)
+    if (-not $IncludeTables -and $para.Range.Tables.Count -gt 0) {
+        $script:nSkipTable += 1
+        return
+    }
+    $pStart = $para.Range.Start
+    $pEnd = $para.Range.End
+
+    # display formulas written as \[ ... \]
+    $searchFrom = $pStart
+    $guardB = 0
+    while ($true) {
+        $q1 = Find-TextIn '\[' $searchFrom $pEnd
+        if ($q1 -lt 0) { break }
+        $q2 = Find-TextIn '\]' ($q1 + 2) $pEnd
+        if ($q2 -lt 0) { break }
+        $lenB = ($q2 + 2) - $q1
+        $rngB = $doc.Range($q1, $q1 + $lenB)
+        $beforeB = $doc.InlineShapes.Count
+        $rngB.Select()
+        try { $null = $word.Run('MTCommand_TeXToggle') } catch {}
+        if ($doc.InlineShapes.Count -eq ($beforeB + 1)) {
+            $script:nConv += 1
+        }
+        else {
+            $script:nFail += 1
+            $errors.Add("object count mismatch (display \\[...\\])")
+        }
+        $para = $doc.Paragraphs.Item($pi)
+        $pEnd = $para.Range.End
+        $searchFrom = $para.Range.Start
+        $guardB += 1
+        if ($guardB -gt 200) { break }
+    }
+
+    $searchFrom = $para.Range.Start
+    $guard = 0
+    while ($true) {
+        $p1 = Find-DollarIn $searchFrom $pEnd
+        if ($p1 -lt 0) { break }
+        $p2 = Find-DollarIn ($p1 + 1) $pEnd
+        if ($p2 -lt 0) { break }
+
+        $display = ($p2 -eq ($p1 + 1))
+        if ($display) {
+            $p3 = Find-DollarIn ($p2 + 1) $pEnd
+            if ($p3 -lt 0) { break }
+            $p4 = Find-DollarIn ($p3 + 1) $pEnd
+            if ($p4 -ne ($p3 + 1)) { $searchFrom = $p1 + 1; continue }
+            $tex = $doc.Range($p1 + 2, $p3).Text
+            $len = ($p4 + 1) - $p1
+            $repl = '\[' + $tex + '\]'
+        }
+        else {
+            $tex = $doc.Range($p1 + 1, $p2).Text
+            $len = ($p2 + 1) - $p1
+            $repl = '$' + $tex + '$'
+        }
+
+        $rng = $doc.Range($p1, $p1 + $len)
+        $before = $doc.InlineShapes.Count
+        $rng.Text = $repl
+        $rng.SetRange($p1, $p1 + $repl.Length)
+        $rng.Select()
+        try {
+            $null = $word.Run('MTCommand_TeXToggle')
+        }
+        catch {
+            $errors.Add("toggle failed: $($_.Exception.Message)")
+            $script:nFail += 1
+            $searchFrom = $p1 + 1
+            continue
+        }
+        if ($doc.InlineShapes.Count -eq ($before + 1)) {
+            $script:nConv += 1
+        }
+        else {
+            # retry once as a display equation
+            $repl2 = '\[' + $tex + '\]'
+            $rng2 = $doc.Range($p1, $p1 + $repl.Length)
+            $rng2.Text = $repl2
+            $rng2.SetRange($p1, $p1 + $repl2.Length)
+            $rng2.Select()
+            try { $null = $word.Run('MTCommand_TeXToggle') } catch {}
+            if ($doc.InlineShapes.Count -eq ($before + 1)) {
+                $script:nConv += 1
+            }
+            else {
+                $snippet = if ($tex.Length -gt 60) { $tex.Substring(0, 60) } else { $tex }
+                $errors.Add("object count mismatch; tex=$snippet")
+                $script:nFail += 1
+                $searchFrom = $p1 + 1
+                continue
+            }
+        }
+        # the paragraph shrank: refresh its bounds and scan again from the top
+        $para = $doc.Paragraphs.Item($pi)
+        $searchFrom = $para.Range.Start
+        $pEnd = $para.Range.End
+        $guard += 1
+        if ($guard -gt 200) { break }
+    }
+}
+
+try {
+    $running = Get-Process WINWORD -ErrorAction SilentlyContinue
+    if ($running) {
+        throw "Microsoft Word is running (PID $($running.Id -join ',')). Close all Word windows first."
+    }
+    if (-not (Test-Path -LiteralPath $InputPath)) { throw "input not found: $InputPath" }
+
+    $word = New-Object -ComObject Word.Application
+    $word.Visible = $false
+    $word.DisplayAlerts = 0
+
+    if ($Resume) {
+        if (-not (Test-Path -LiteralPath $progressDoc) -or -not (Test-Path -LiteralPath $progressJson)) {
+            throw "resume files not found: $progressDoc / $progressJson"
+        }
+        $doc = $word.Documents.Open($progressDoc, $false, $false)
+        $state = Get-Content -LiteralPath $progressJson -Raw -Encoding UTF8 | ConvertFrom-Json
+        $totalParas = [int]$state.total
+        $nextIndex = [int]$state.next_index
+        if ($nextIndex -lt 1) { $nextIndex = 0 }
+    }
+    else {
+        $doc = $word.Documents.Open($InputPath, $false, $true)   # read-only
+        $totalParas = $doc.Paragraphs.Count
+        $nextIndex = $totalParas
+        Remove-Item -LiteralPath $progressDoc, $progressJson -Force -ErrorAction SilentlyContinue
+    }
+
+    # 0) warn about Chinese inside \text{} before conversion (MathType may
+    #    mis-encode CJK); scanning must happen while the LaTeX text still exists
+    $plainAll = $doc.Content.Text
+    $cjkText = [regex]::Matches($plainAll, '\\text\{[^}]*[\u4e00-\u9fa5][^}]*\}')
+    if ($cjkText.Count -gt 0) {
+        $samples = @()
+        foreach ($w in $cjkText) { $samples += $w.Value }
+        $warnings.Add("CJK inside \\text{} (check manually): " + (($samples | Select-Object -First 3) -join '; '))
+    }
+
+    # 1) LaTeX text formulas -> MathType (paragraph by paragraph, resumable)
+    for ($pi = $nextIndex; $pi -ge 1; $pi--) {
+        Convert-Paragraph $pi
+        @{ next_index = $pi - 1; total = $totalParas } | ConvertTo-Json |
+            Set-Content -LiteralPath $progressJson -Encoding UTF8
+        if ((($totalParas - $pi) + 1) % $ChunkSize -eq 0 -and $pi -gt 1) {
+            $doc.SaveAs2($progressDoc, 16)
+            Write-Host "progress snapshot: $($totalParas - $pi + 1)/$totalParas paragraphs"
+        }
+        if (($totalParas - $pi) % 50 -eq 0 -and $pi -lt $totalParas) {
+            Write-Host "progress: $($totalParas - $pi)/$totalParas paragraphs, converted=$script:nConv"
+        }
+    }
+
+    # 2) optional numbering handling
+    if ($StripNumbering -and $RenumberChapter -eq 0) {
+        # 2a) drop orphan number paragraphs left by display-equation conversion
+        for ($pi = $doc.Paragraphs.Count; $pi -ge 2; $pi--) {
+            $para = $doc.Paragraphs.Item($pi)
+            $prev = $doc.Paragraphs.Item($pi - 1)
+            $t = $para.Range.Text.Trim()
+            if ($prev.Range.InlineShapes.Count -ge 1 -and $t -match '^[.·]?\s*\(?\d+([.-]\d+)?\)?$') {
+                $para.Range.Delete() | Out-Null
+                $nStrip += 1
+            }
+        }
+        # 2b) drop trailing text numbers inside display-equation paragraphs
+        for ($pi = $doc.Paragraphs.Count; $pi -ge 1; $pi--) {
+            $para = $doc.Paragraphs.Item($pi)
+            if ($para.Range.InlineShapes.Count -lt 1) { continue }
+            $plain = $para.Range.Text
+            $plain = $plain -replace "`t", ""
+            $plain = $plain -replace [char]1, ""
+            $plain = $plain -replace [char]2, ""
+            if ($plain.Trim() -ne "") { continue }
+            $m = [regex]::Match($para.Range.Text, '\s*\(\s*\d+([.-]\d+)?\s*\)\s*$')
+            if ($m.Success) {
+                $s = $para.Range.Start + $m.Index
+                $e = $s + $m.Length - 1
+                if ($e -gt $s -and $s -ge $para.Range.Start -and $e -le ($para.Range.End - 1)) {
+                    $doc.Range($s, $e).Delete() | Out-Null
+                    $nStrip += 1
+                }
+            }
+        }
+    }
+
+    if ($RenumberChapter -gt 0) {
+        # 2a) drop orphan number paragraphs produced by display conversion
+        for ($pi = $doc.Paragraphs.Count; $pi -ge 2; $pi--) {
+            $para = $doc.Paragraphs.Item($pi)
+            $prev = $doc.Paragraphs.Item($pi - 1)
+            $t = $para.Range.Text.Trim()
+            if ($prev.Range.InlineShapes.Count -ge 1 -and $t -match '^[.·]?\s*\(?\d+([.-]\d+)?\)?$') {
+                $para.Range.Delete() | Out-Null
+            }
+        }
+        # 2b) add a fresh MathType number field to display-equation paragraphs
+        for ($pi = $doc.Paragraphs.Count; $pi -ge 1; $pi--) {
+            $para = $doc.Paragraphs.Item($pi)
+            if ($para.Range.InlineShapes.Count -lt 1) { continue }
+            $plain = $para.Range.Text
+            $plain = $plain -replace "`t", ""
+            $plain = $plain -replace [char]1, ""
+            $plain = $plain -replace [char]2, ""
+            $plain = $plain.Trim()
+            if ($plain -ne "") { continue }   # inline equations keep no number
+            $text = $para.Range.Text
+            $m = [regex]::Match($text, '\s*\(\s*\d+([.-]\d+)?\s*\)\s*$')
+            if ($m.Success) {
+                $s = $para.Range.Start + $m.Index
+                $e = $s + $m.Length - 1
+                if ($e -gt $s -and $s -ge $para.Range.Start -and $e -le ($para.Range.End - 1)) {
+                    $doc.Range($s, $e).Delete() | Out-Null
+                }
+            }
+            $sel = $word.Selection
+            $end = $para.Range.End
+            $sel.SetRange($end - 1, $end - 1)
+            $sel.TypeText("`t")
+            $null = $word.Run('MTCommand_InsertEqnNum')
+            $nRenumber += 1
+        }
+    }
+
+    # 3) save as a new document and clear progress files
+    $doc.SaveAs2($OutputPath, 16)
+    Remove-Item -LiteralPath $progressDoc, $progressJson -Force -ErrorAction SilentlyContinue
+    $doc.Close(0)
+    $doc = $null
+    Write-Result $true 'done'
+    exit 0
+}
+catch {
+    $errors.Add($_.Exception.Message)
+    try {
+        if ($null -ne $doc) {
+            $doc.SaveAs2($progressDoc, 16)
+            @{ next_index = [Math]::Max(1, $pi); total = $totalParas } | ConvertTo-Json |
+                Set-Content -LiteralPath $progressJson -Encoding UTF8
+            $errors.Add("progress saved; rerun with -Resume to continue")
+        }
+    } catch {}
+    try { if ($null -ne $doc) { $doc.Close(0) } } catch {}
+    Write-Result $false $_.Exception.Message
+    exit 1
+}
+finally {
+    try { if ($null -ne $word) { $word.Quit() } } catch {}
+    try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null } catch {}
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    Start-Sleep -Seconds 2
+    Get-Process WINWORD -ErrorAction SilentlyContinue |
+        Where-Object { $_.StartTime -ge $startedAt } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+}

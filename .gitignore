@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# generated artifacts
+examples/*-marker.docx
+examples/demo.docx
+examples/demo.pdf
+examples/*.png
+*.tmp.docx
+~$*.docx

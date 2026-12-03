@@ -1,0 +1,263 @@
+# docx2mathtype
+
+把 **Word 文档里的公式**转换为真正的 **MathType 对象**（`Equation.DSMT4`），支持 LaTeX 文本、Word 自带公式（OMML）、行内/显示公式、表格内公式，以及保留编号、单章重编号、多章自动编号和去掉编号。
+
+## 痛点
+
+写论文/报告时，公式往往不是一开始就是 MathType：
+
+1. **AI 或脚本生成的 docx，公式是 LaTeX 纯文本**
+   `$E = mc^2$`、`$$\int_0^1 x\,\mathrm{d}x$$` 在 Word 里只是一串字符，导师、期刊或投稿系统却要求“MathType 公式对象”。
+
+2. **Word 自带公式（OMML）与 MathType 不互通**
+   用 Word 公式编辑器写的公式，投稿时要逐个“转换”成 MathType；MathType 的 Convert Equations 对复杂文档容易漏转、错位。
+
+3. **手工转换长文档会崩**
+   公式一多，Word 无响应；转换中断后只能从头再来；编号被 MathType 推到下一段、正文引用 `式 (3)` 对不上号。
+
+4. **边角问题反复踩坑**
+   表格单元格里的公式转不了、`\text{中文}` 变乱码、`aligned` 环境报错、`\mid` 渲染出多余空格、宽公式的编号掉到下一行。
+
+5. **没有 Word/MathType 的环境无法处理**
+   CI、Linux 服务器、没装 MathType 的电脑，连“打开文档手工转”都做不到。
+
+`docx2mathtype` 把上述流程做成可重复的命令行管线：**以 Word 文档为输入，原位替换公式，不重建文档、不改变排版**。
+
+## 解决方案
+
+两条转换路径，共用同一套编号与校验工具：
+
+| 路径 | 依赖 | 适用 | 质量 |
+|---|---|---|---|
+| Word 路径 `convert.ps1` | Windows + Word + MathType 7 | 正文公式（显示 + 行内） | 完整排版，推荐 |
+| 离线路径 `offline.py` | 纯 Python | 无 Word/MathType 环境；**表格内公式** | 结构正确，字号固定 10pt |
+
+```
+输入 .docx
+ ├─ OMML（Word 公式）──► omml2tex.py ──► LaTeX 文本
+ ├─ LaTeX 文本 ─────────┐
+ │                      ▼
+ │            sanitize_latex.py（aligned→matrix、中文移出公式、\mid→|）
+ │                      ▼
+ │            convert.ps1（Word + MathType 原位 TeXToggle）
+ │                      ▼
+ │            offline.py（可选：补转表格内公式，不碰已有对象）
+ │                      ▼
+ │            fix_numbering.py（合并被拆出的编号 + 重建右对齐 tab）
+ │                      ▼
+ │            renumber_chapters.py（可选：按章重编号 + 同步引用）
+ │                      ▼
+ └──────────► validate.py（对象数 / OMML / LaTeX 残留 / 编号）
+                        ▼
+              export_pdf.ps1（PDF 目检）
+```
+
+## 功能
+
+- **输入就是 .docx**：不要求 Markdown，不重建页面、字体、图表、页眉页脚。
+- **公式来源**：LaTeX 文本（`$...$`、`$$...$$`、`\[...\]`）、Word 自带公式（OMML）、混合文档。
+- **行内 + 显示公式**：行内保持基线，显示公式居中、编号右对齐。
+- **表格内公式**：Word 路径跳过，离线路径补转（课程大作业实测 12 个）。
+- **编号**：
+  - 保留原文编号（默认）；
+  - 单章重编号 `(3-1)`（`-RenumberChapter 3`）；
+  - 多章自动编号 `(2-1)`、`(3-1)`…（`renumber_chapters`，同步正文 `式 (n)` 引用）；
+  - 完全去编号（`-StripNumbering`）。
+- **长文档**：每 50 段保存快照，中断后 `-Resume` 续跑。
+- **校验**：`validate` 按 ProgID 精确计数，检查 OMML/LaTeX 残留、编号连续性（连续或按章）。
+- **PDF 目检**：`export_pdf.ps1` 导出 PDF，检查空白框、编号错位、公式压扁。
+
+## 环境
+
+- **Word 路径**：Windows + Microsoft Word + MathType 7（Word 加载项提供 `MTCommand_TeXToggle`）。
+- **离线路径**：Python ≥ 3.9，`latex2mathml`、`omml-converter`（`pip install -e .` 自动安装）。
+- OMML→LaTeX 需要 Office 自带的 `OMML2MML.XSL`（自动查找，可用 `OMML2MML_XSL` 指定）。
+
+> MathType 为商业软件，本仓库不包含、不分发。
+
+## 快速开始
+
+```bash
+pip install -e .
+```
+
+### A. 标准流程（Word + MathType）
+
+```powershell
+# 0) 含 Word 自带公式时，先转成 LaTeX 文本（无 OMML 可跳过）
+python -m docx2mathtype.omml2tex in.docx stage1.docx
+
+# 0b) 预处理 MathType 不支持的 LaTeX（aligned → matrix、中文移出公式、\mid → |）
+python -m docx2mathtype.sanitize_latex stage1.docx --json
+
+# 1) 关闭所有 Word 窗口后转换
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx
+
+# 2) 合并被 MathType 推到下一段的编号，并重建右对齐 tab
+python -m docx2mathtype.fix_numbering out.docx --json
+
+# 2b) 若仍有公式转换失败（failed > 0），降级为 Word 原生公式
+python -m docx2mathtype.fallback_omml out.docx --json
+
+# 3) 校验
+python -m docx2mathtype.validate out.docx --json
+```
+
+### B. 表格内公式（离线补转）
+
+Word 路径会跳过表格（MathType 在表格里实测抛“数值超出范围”）。正文转完后，用离线路径补表格：
+
+```bash
+python -m docx2mathtype.offline out.docx
+python -m docx2mathtype.fix_numbering out.docx --json
+python -m docx2mathtype.validate out.docx --json
+```
+
+`offline` 只处理剩余的文本公式/OMML，不会动已经转换好的 MathType 对象。
+
+### C. 多章自动编号（如 `(2-1)`、`(3-1)`）
+
+```bash
+python -m docx2mathtype.renumber_chapters out.docx --json
+python -m docx2mathtype.validate out.docx --json   # text_numbers 按章检查
+```
+
+输出示例：
+
+```json
+{"chapters": {"2": 7, "3": 3, "4": 6, "5": 1},
+ "numbers": ["2-1", "...", "5-1"], "references_updated": 5}
+```
+
+按一级标题（`2  系统建模`）自动分章，同步更新正文 `式 (n)` 引用。
+`convert.ps1 -RenumberChapter N` 是**单章**模式（整篇编为 `(N-1)`、`(N-2)`…）。
+
+### D. 去掉编号
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -StripNumbering
+python -m docx2mathtype.validate out.docx --json   # number_fields = 0
+```
+
+### E. 纯离线模式（无 Word / MathType）
+
+```bash
+python -m docx2mathtype.offline in.docx
+python -m docx2mathtype.validate in.docx --json
+```
+
+LaTeX 文本 → OMML → MathType OLE（`omml-converter`），ProgID 归一化为 `Equation.DSMT4`。
+分式、矩阵、cases 正常；字号固定 10pt，求和/积分上下限偶尔退化为右侧上下标。适合 CI 或降级输出，正式排版用 Word 路径。
+
+### F. 长文档分块与续跑
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -ChunkSize 50
+# 中断后
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -Resume
+```
+
+## 实测：课程大作业
+
+`examples/coursework.docx` 是一篇《现代控制理论》课程大作业（一级倒立摆 LQR 控制），由 `examples/make_coursework.py` 生成：
+
+- 封面、摘要、6 章正文、2 张仿真图、2 个表格、5 条参考文献；
+- 17 个编号显示公式 + 38 个行内公式 + 12 个表格内公式；
+- 公式覆盖矩阵、分段函数、积分、范数、花体、上下标、`rank`、`\text{}` 等。
+
+转换结果：
+
+| 文件 | 内容 | 结果 |
+|---|---|---|
+| `examples/coursework-out.docx` | 连续编号 `(1)`—`(17)` | 67 个 MathType 对象（55 正文 + 12 表格），`validate ok` |
+| `examples/coursework-ch.docx` | 按章编号 `(2-1)`—`(5-1)` | 67 个对象，17 个编号按章分配，5 处正文引用同步更新 |
+| `examples/coursework-out.pdf` | 8 页 PDF | 编号右对齐、图题同页、表格不跨页 |
+| `examples/coursework-ch.pdf` | 8 页 PDF | 跨章编号从 `(3-1)` 重新开始 |
+
+`validate` 输出（章节版）：
+
+```json
+{"ok": true, "mathtype_objects": 67, "ole_objects": 67,
+ "word_omath": 0, "latex_markers_left": 0, "latex_residue": 0,
+ "text_numbers": ["2-1", "2-2", "2-3", "2-4", "2-5", "2-6", "2-7",
+                  "3-1", "3-2", "3-3", "4-1", "4-2", "4-3", "4-4",
+                  "4-5", "4-6", "5-1"]}
+```
+
+### 小样例 `examples/sample.docx`
+
+- 2 个行内 LaTeX、1 个显示 LaTeX、2 个 OMML、原文编号 `(1)(2)`；
+- 默认：5 个对象，编号与公式同行；
+- `-RenumberChapter 3`：编号变 `(3-1)(3-2)`，行内不编号；
+- `-StripNumbering`：5 个对象、编号字段 0。
+
+## 复杂公式支持
+
+| 公式类型 | Word 路径 | 离线路径 |
+|---|---|---|
+| 分式、根式、上下标、求和、积分、范数、花体、粗体 | ✅ | ✅ |
+| 矩阵（bmatrix）、分段（cases） | ✅ | ✅ |
+| 多行对齐（aligned） | ⚠️ `sanitize_latex` 转 matrix，对齐丢失 | ⚠️ 同上 |
+| 中文 `\text{}` | ✅ 自动移出公式 | ✅ 正常显示 |
+| `\mid` 条件竖线 | ✅ 归一化为 `|` 间距对称 | ✅ 正常 |
+| 表格内公式 | ⚠️ 跳过，需离线补转 | ✅ |
+| 编号排版 | ✅ 保留/单章/多章/去编号 | ✅ 保留并重建右对齐 tab |
+
+## 校验与目检
+
+`validate.py` 只看 XML：对象数、OMML 残留、LaTeX 残留、编号连续性。**排版效果必须导出 PDF 目检**：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
+  -InputPath out.docx -OutputPath out.pdf
+python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('out-p1.png')"
+```
+
+PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存损坏；正常应看到完整公式。重点看公式居中、编号右对齐、分式/上下限是否被压扁、公式字号与正文是否协调。
+
+## 已知限制
+
+1. Word 路径仅 Windows；转换期间不能打开任何 Word 文档（单实例）。
+2. Word 路径不处理表格内公式（MathType 在表格内抛“数值超出范围”），用离线路径补转。
+3. `aligned` 只能转 `matrix`，多行对齐语义丢失。
+4. 离线路径公式字号固定 10pt，略小于正文；部分结构（求和上下限）会退化为右侧上下标。
+5. OMML→LaTeX 为自研简化转换，复杂排版可能失真；转换后务必 `validate` + PDF 目检。
+6. 显示公式转换后可能被 MathType 拆成独立段落，用 `fix_numbering` 合并；宽公式编号可能掉行，`fix_numbering` 会清理重复 tab，但极端宽度仍需缩小公式或分式拆行。
+
+## 设计取舍
+
+| 方案 | 状态 | 原因 |
+|---|---|---|
+| MathType 官方 Convert Equations | 未调用 | 需人工点选，长文档不可控，与自动化冲突 |
+| Word COM 宏 `MTCommand_TeXToggle` | ✅ 主路径 | 原位替换、保留编号、质量最好 |
+| 纯 Python OLE 注入 | ✅ 降级路径 | 无 Word 环境可用，支持表格 |
+| 自研 OMML→LaTeX | ✅ | 避免依赖 Word 转换 OMML，覆盖常见结构 |
+| `latex2mathml` + Office XSL | ✅ 离线路径 | 成熟库 + 官方 XSL，转换稳定 |
+
+## 目录
+
+```
+src/docx2mathtype/
+  omml2tex.py           OMML → LaTeX 文本
+  sanitize_latex.py     aligned→matrix、中文移出公式、\mid→|、全角符号
+  convert.ps1           Word COM + MathType：文本公式 → MathType 对象
+  offline.py            离线：LaTeX/OMML → MathType OLE（纯 Python）
+  fallback_omml.py      转换失败 → Word 原生公式（降级）
+  fix_numbering.py      合并编号段 + 重建右对齐 tab
+  renumber_chapters.py  按章重编号 (章-序) + 同步引用
+  postprocess.py        单章编号 (1.1) → (N-1)
+  validate.py           对象/OMath/标记/编号校验
+  export_pdf.ps1        docx → PDF（目检）
+skill/SKILL.md          AI agent 工作流
+skill/references/       故障排查与公式约定
+examples/               课程大作业（源/成品/PDF）、小样例、生成脚本
+tests/                  纯 Python 单测
+```
+
+## License
+
+MIT。
