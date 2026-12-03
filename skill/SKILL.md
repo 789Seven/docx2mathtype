@@ -148,6 +148,8 @@ Acceptance:
 - `latex_markers_left == 0`
 - `numbers` consecutive when renumbering (field-based numbers)
 - `text_numbers` consecutive (continuous `1..N` or per-chapter `2-1, 2-2, …`)
+- `cross_references.broken == 0`; broken targets are warnings — refresh fields
+  (`Ctrl+A`, `F9`) and reconnect stale references after renumbering
 
 ### 6. Visual check
 

@@ -220,13 +220,21 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 
 ## Validation and visual check
 
-`validate.py` only inspects XML: object count, OMML residue, LaTeX residue, numbering. **Layout must be checked in a PDF**:
+`validate.py` only inspects XML: object count, OMML residue, LaTeX residue, numbering, and cross-reference fields. **Layout must be checked in a PDF**:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
   -InputPath out.docx -OutputPath out.pdf
 python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('out-p1.png')"
 ```
+
+`cross_references` in the report counts:
+
+- `word_ref_fields`: Word `REF` fields (simple and complex);
+- `resolved` / `broken`: whether the target bookmark exists, with `broken_targets`;
+- `mathtype_refs` / `gotobutton`: MathType reference fields.
+
+Broken references are **warnings**, not errors: the converter does not rewrite field code. Refresh with `Ctrl+A → F9` after conversion and reconnect any field that still points to a missing bookmark.
 
 An OLE object in the PDF is drawn from MathType's cached metafile: a blank box means a broken cache. Check centering, right-aligned numbers, flattened fractions/limits, and equation size against body text.
 
@@ -238,6 +246,7 @@ An OLE object in the PDF is drawn from MathType's cached metafile: a blank box m
 4. Offline formulas are fixed at 10 pt; some structures (sum limits) degrade to right-side scripts.
 5. OMML → LaTeX is a simplified in-house converter; always run `validate` and inspect the PDF.
 6. MathType may split display equations into their own paragraph; use `fix_numbering`. Wide equations can still push numbers to the next line — split or scale them.
+7. Existing Word `REF` / MathType reference fields are not rewritten or rebuilt; `validate` reports broken targets. Refresh with `Ctrl+A → F9`, then reconnect stale references manually.
 
 ## FAQ
 

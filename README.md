@@ -230,13 +230,21 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 
 ## 校验与目检
 
-`validate.py` 只看 XML：对象数、OMML 残留、LaTeX 残留、编号连续性。**排版效果必须导出 PDF 目检**：
+`validate.py` 只看 XML：对象数、OMML 残留、LaTeX 残留、编号连续性，以及交叉引用域。**排版效果必须导出 PDF 目检**：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
   -InputPath out.docx -OutputPath out.pdf
 python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('out-p1.png')"
 ```
+
+`validate` 输出里的 `cross_references` 会统计：
+
+- `word_ref_fields`：Word `REF` 域数量（`fldSimple` + 复杂域 `instrText`）；
+- `resolved` / `broken`：引用目标书签是否存在，`broken_targets` 列出缺失书签；
+- `mathtype_refs` / `gotobutton`：MathType 引用域数量。
+
+断链只给 **warning**，不阻断转换：转换器不改写域代码，重编号后需要 `Ctrl+A → F9` 刷新，失效的引用再手动重连。
 
 PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存损坏；正常应看到完整公式。重点看公式居中、编号右对齐、分式/上下限是否被压扁、公式字号与正文是否协调。
 
@@ -248,6 +256,7 @@ PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存�
 4. 离线路径公式字号固定 10pt，略小于正文；部分结构（求和上下限）会退化为右侧上下标。
 5. OMML→LaTeX 为自研简化转换，复杂排版可能失真；转换后务必 `validate` + PDF 目检。
 6. 显示公式转换后可能被 MathType 拆成独立段落，用 `fix_numbering` 合并；宽公式编号可能掉行，`fix_numbering` 会清理重复 tab，但极端宽度仍需缩小公式或分式拆行。
+7. 已有的 Word `REF` / MathType 引用域不会自动改写或重建；`validate` 会统计并提示断链，转换后按 `Ctrl+A → F9` 刷新，失效引用需手动重连。
 
 ## FAQ
 

@@ -113,6 +113,37 @@ def check_text_numbers(nums: list[str]) -> list[str]:
     return ["mixed continuous and chapter-based equation numbers"]
 
 
+def cross_reference_report(xml: str) -> dict:
+    """Count Word REF fields and MathType reference fields.
+
+    Word REF fields (simple or complex) point at bookmarks.  MathType equation
+    references use ``MTReference`` + ``GOTOBUTTON`` and a nested ``REF`` to a
+    ``ZEqnNum...`` bookmark.  Broken targets are reported as warnings: the
+    converter does not rewrite field code, so stale fields need manual
+    inspection after a renumbering.
+    """
+    bookmarks = set(re.findall(r'<w:bookmarkStart[^>]*w:name="([^"]+)"', xml))
+    instrs = re.findall(r'<w:fldSimple[^>]*w:instr="([^"]*)"', xml)
+    instrs += re.findall(r"<w:instrText[^>]*>([^<]*)</w:instrText>", xml)
+
+    targets = []
+    for instr in instrs:
+        for m in re.finditer(r"\bREF\s+([^\s\\\"<>]+)", instr, re.I):
+            targets.append(m.group(1))
+
+    resolved = [t for t in targets if t in bookmarks]
+    broken = [t for t in targets if t not in bookmarks]
+    return {
+        "word_ref_fields": len(targets),
+        "bookmarks": len(bookmarks),
+        "resolved": len(resolved),
+        "broken": len(broken),
+        "broken_targets": sorted(set(broken))[:10],
+        "mathtype_refs": xml.count("MTReference"),
+        "gotobutton": xml.count("GOTOBUTTON"),
+    }
+
+
 def count_omath_outside_fallback(xml: str) -> tuple[int, int]:
     """OMML equations in the body vs. kept as mc:Fallback copies."""
     fallback = len(re.findall(r"<m:oMath[ >/]",
@@ -134,6 +165,7 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
     fields = xml.count("MTPlaceRef")
     numbers = number_values(xml)
     text_numbers = text_equation_numbers(xml)
+    cross_refs = cross_reference_report(xml)
 
     errors = []
     warnings = []
@@ -155,6 +187,15 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
     if numbers and numbers != list(range(1, len(numbers) + 1)):
         errors.append(f"equation numbers not sequential: {numbers}")
     errors.extend(check_text_numbers(text_numbers))
+    if cross_refs["broken"]:
+        warnings.append(
+            f"{cross_refs['broken']} cross-reference field(s) point to "
+            f"missing bookmarks: {', '.join(cross_refs['broken_targets'])}")
+    if cross_refs["mathtype_refs"] or cross_refs["gotobutton"]:
+        warnings.append(
+            f"{cross_refs['mathtype_refs']} MathType reference field(s) / "
+            f"{cross_refs['gotobutton']} GOTOBUTTON field(s) present; "
+            "update fields (Ctrl+A, F9) and inspect references after conversion")
 
     return {
         "ok": not errors,
@@ -167,6 +208,7 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
         "number_fields": fields,
         "numbers": numbers,
         "text_numbers": text_numbers,
+        "cross_references": cross_refs,
         "errors": errors,
         "warnings": warnings,
     }
