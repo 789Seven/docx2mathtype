@@ -1,5 +1,16 @@
 # docx2mathtype
 
+**中文** | [English](README.en.md)
+
+> **给 AI Agent**：把本仓库装进你的 skills 目录，然后阅读 `skill/SKILL.md` 执行。
+>
+> ```bash
+> git clone https://github.com/789Seven/docx2mathtype \
+>   ~/.config/opencode/skills/docx2mathtype
+> ```
+>
+> Claude Code / Codex 等使用不同的 skills 目录时，替换目标路径即可；项目以已有 Word 文档为输入，不重建文档。
+
 把 **Word 文档里的公式**转换为真正的 **MathType 对象**（`Equation.DSMT4`），支持 LaTeX 文本、Word 自带公式（OMML）、行内/显示公式、表格内公式，以及保留编号、单章重编号、多章自动编号和去掉编号。
 
 ## 痛点

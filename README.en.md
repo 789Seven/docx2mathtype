@@ -1,0 +1,264 @@
+# docx2mathtype
+
+[中文](README.md) | **English**
+
+> **For AI agents:** install this repository into your skills directory, then read `skill/SKILL.md` and follow it.
+>
+> ```bash
+> git clone https://github.com/789Seven/docx2mathtype \
+>   ~/.config/opencode/skills/docx2mathtype
+> ```
+>
+> Adjust the target path for Claude Code, Codex, or other agents. The skill takes an existing Word document as input; it never rebuilds the document from Markdown.
+
+Convert equations **inside an existing Word document** into genuine **MathType objects** (`Equation.DSMT4`). Supports LaTeX text, Word built-in equations (OMML), inline and display formulas, table-cell formulas, keeping the original numbering, single-chapter renumbering, automatic multi-chapter numbering, and stripping numbering.
+
+## Pain points
+
+1. **AI- or script-generated docx contains plain LaTeX text**
+   `$E = mc^2$` is just characters in Word, while supervisors, journals, and submission systems require real MathType objects.
+
+2. **Word built-in equations (OMML) do not interoperate with MathType**
+   Equations written in Word's equation editor must be converted one by one; MathType's *Convert Equations* misses or misplaces formulas in complex documents.
+
+3. **Manual conversion collapses on long documents**
+   Word freezes after a few dozen formulas; an interrupted run starts over; MathType pushes numbers into the next paragraph and in-text references like `式 (3)` no longer match.
+
+4. **Edge cases keep biting**
+   Formulas in table cells, `\text{中文}` turning into mojibake, `aligned` failing, `\mid` producing an unbalanced space, and wide formulas pushing their numbers to the next line.
+
+5. **No Word/MathType environment**
+   CI, Linux servers, and machines without MathType cannot even open the document to convert manually.
+
+`docx2mathtype` turns this into a repeatable command-line pipeline: **input is a Word document, formulas are replaced in place, layout is preserved**.
+
+## How it works
+
+Two conversion paths share the same numbering and validation tools:
+
+| Path | Requires | Scope | Quality |
+|---|---|---|---|
+| Word path `convert.ps1` | Windows + Word + MathType 7 | Body formulas (display + inline) | Fully typeset, recommended |
+| Offline path `offline.py` | Pure Python | No Word/MathType environments; **table cells** | Correct structure, fixed 10 pt |
+
+```
+input .docx
+ ├─ OMML (Word equations) ──► omml2tex.py ──► LaTeX text
+ ├─ LaTeX text ─────────────┐
+ │                          ▼
+ │                sanitize_latex.py (aligned→matrix, move CJK out, \mid→|)
+ │                          ▼
+ │                convert.ps1 (Word + MathType TeXToggle, in place)
+ │                          ▼
+ │                offline.py (optional: fill table cells, leaves existing objects alone)
+ │                          ▼
+ │                fix_numbering.py (merge split numbers + rebuild right-aligned tab)
+ │                          ▼
+ │                renumber_chapters.py (optional: chapter numbers + reference sync)
+ │                          ▼
+ └──────────────► validate.py (objects / OMML / LaTeX residue / numbering)
+                            ▼
+                  export_pdf.ps1 (visual inspection)
+```
+
+## Features
+
+- **Input is .docx**: no Markdown, no rebuilding pages, fonts, figures, headers, or footers.
+- **Formula sources**: LaTeX text (`$...$`, `$$...$$`, `\[...\]`), OMML, or a mix.
+- **Inline + display**: inline formulas stay on the baseline; displays are centered with right-aligned numbers.
+- **Table cells**: skipped by the Word path, filled by the offline path (12 formulas in the demo).
+- **Numbering**:
+  - keep the original numbers (default);
+  - single-chapter renumbering `(3-1)` (`-RenumberChapter 3`);
+  - automatic multi-chapter numbering `(2-1)`, `(3-1)`, … (`renumber_chapters`, updates `式 (n)` references);
+  - strip numbering (`-StripNumbering`).
+- **Long documents**: snapshot every 50 paragraphs; resume with `-Resume`.
+- **Validation**: `validate` counts objects by ProgID, checks OMML/LaTeX residue, and verifies numbering (continuous or per chapter).
+- **PDF inspection**: `export_pdf.ps1` reveals blank boxes, misplaced numbers, and flattened formulas.
+
+## Requirements
+
+- **Word path**: Windows + Microsoft Word + MathType 7 (the Word add-in providing `MTCommand_TeXToggle`).
+- **Offline path**: Python ≥ 3.9 with `latex2mathml` and `omml-converter` (installed by `pip install -e .`).
+- OMML → LaTeX uses Microsoft Office's `OMML2MML.XSL` (auto-detected; override with `OMML2MML_XSL`).
+
+> MathType is commercial software. This repository does not include or distribute it.
+
+## Quick start
+
+```bash
+pip install -e .
+```
+
+### A. Standard pipeline (Word + MathType)
+
+```powershell
+# 0) If the document has Word equations, rewrite them as LaTeX text first
+python -m docx2mathtype.omml2tex in.docx stage1.docx
+
+# 0b) Pre-sanitize unsupported LaTeX (aligned → matrix, CJK out, \mid → |)
+python -m docx2mathtype.sanitize_latex stage1.docx --json
+
+# 1) Close every Word window, then convert
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx
+
+# 2) Merge numbers pushed into the next paragraph and rebuild the right-aligned tab
+python -m docx2mathtype.fix_numbering out.docx --json
+
+# 2b) Optional fallback for failed formulas (Word native equations)
+python -m docx2mathtype.fallback_omml out.docx --json
+
+# 3) Validate
+python -m docx2mathtype.validate out.docx --json
+```
+
+### B. Table-cell formulas (offline fill)
+
+The Word path skips tables (MathType raises "value out of range" inside cells). Convert the body first, then fill the tables:
+
+```bash
+python -m docx2mathtype.offline out.docx
+python -m docx2mathtype.fix_numbering out.docx --json
+python -m docx2mathtype.validate out.docx --json
+```
+
+`offline` only touches remaining text/OMML formulas and never modifies existing MathType objects.
+
+### C. Multi-chapter numbering (`(2-1)`, `(3-1)`, …)
+
+```bash
+python -m docx2mathtype.renumber_chapters out.docx --json
+python -m docx2mathtype.validate out.docx --json   # per-chapter text_numbers
+```
+
+```json
+{"chapters": {"2": 7, "3": 3, "4": 6, "5": 1},
+ "numbers": ["2-1", "...", "5-1"], "references_updated": 5}
+```
+
+Level-1 headings (`2  System modelling`) define the chapter; in-text `式 (n)` references are updated too. `convert.ps1 -RenumberChapter N` is the single-chapter variant.
+
+### D. Strip numbering
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -StripNumbering
+python -m docx2mathtype.validate out.docx --json   # number_fields = 0
+```
+
+### E. Pure offline mode (no Word / MathType)
+
+```bash
+python -m docx2mathtype.offline in.docx
+python -m docx2mathtype.validate in.docx --json
+```
+
+LaTeX text → OMML → MathType OLE (`omml-converter`), ProgID normalized to `Equation.DSMT4`. Fractions, matrices, and cases render correctly; the size is fixed at 10 pt and sum/integral limits may fall to the right of the symbol. Use it for CI or as a degraded output; prefer the Word path for final typesetting.
+
+### F. Chunking and resume
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -ChunkSize 50
+# after an interruption
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
+  -InputPath stage1.docx -OutputPath out.docx -Resume
+```
+
+## Demo
+
+`examples/coursework.docx` is a realistic course assignment (inverted pendulum + LQR) produced by `examples/make_coursework.py`:
+
+- cover, abstract, 6 chapters, 2 figures, 2 tables, 5 references;
+- 17 numbered display formulas + 38 inline formulas + 12 table formulas;
+- matrices, cases, integrals, norms, calligraphic letters, scripts, `rank`, `\text{}`.
+
+| File | Contents | Result |
+|---|---|---|
+| `examples/coursework-out.docx` | continuous numbers `(1)`–`(17)` | 67 MathType objects (55 body + 12 table), `validate ok` |
+| `examples/coursework-ch.docx` | chapter numbers `(2-1)`–`(5-1)` | 67 objects, 17 numbers per chapter, 5 references updated |
+| `examples/coursework-out.pdf` | 8 pages | numbers right-aligned, captions with figures, tables not split |
+| `examples/coursework-ch.pdf` | 8 pages | chapter numbering restarts at `(3-1)` |
+
+`validate` output (chapter version):
+
+```json
+{"ok": true, "mathtype_objects": 67, "ole_objects": 67,
+ "word_omath": 0, "latex_markers_left": 0, "latex_residue": 0,
+ "text_numbers": ["2-1", "2-2", "...", "5-1"]}
+```
+
+### Small sample `examples/sample.docx`
+
+- 2 inline LaTeX, 1 display LaTeX, 2 OMML, original numbers `(1)(2)`;
+- default: 5 objects, numbers on the same line;
+- `-RenumberChapter 3`: `(3-1)(3-2)`, inline formulas unnumbered;
+- `-StripNumbering`: 5 objects, zero number fields.
+
+## Formula support
+
+| Formula type | Word path | Offline path |
+|---|---|---|
+| Fractions, roots, scripts, sums, integrals, norms, calligraphic, bold | ✅ | ✅ |
+| Matrices (bmatrix), cases | ✅ | ✅ |
+| Multi-line aligned | ⚠️ `sanitize_latex` converts to matrix, alignment lost | ⚠️ same |
+| Chinese `\text{}` | ✅ moved out of the formula | ✅ renders |
+| `\mid` | ✅ normalized to `|` with symmetric spacing | ✅ |
+| Table cells | ⚠️ skipped, fill with offline path | ✅ |
+| Numbering | ✅ keep / single / multi / strip | ✅ keep + rebuild tab |
+
+## Validation and visual check
+
+`validate.py` only inspects XML: object count, OMML residue, LaTeX residue, numbering. **Layout must be checked in a PDF**:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File src\docx2mathtype\export_pdf.ps1 `
+  -InputPath out.docx -OutputPath out.pdf
+python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('out-p1.png')"
+```
+
+An OLE object in the PDF is drawn from MathType's cached metafile: a blank box means a broken cache. Check centering, right-aligned numbers, flattened fractions/limits, and equation size against body text.
+
+## Limitations
+
+1. The Word path is Windows-only; Word must not be open during conversion (single instance).
+2. The Word path does not convert table cells (MathType raises "value out of range"); use the offline path afterwards.
+3. `aligned` is converted to `matrix`; alignment semantics are lost.
+4. Offline formulas are fixed at 10 pt; some structures (sum limits) degrade to right-side scripts.
+5. OMML → LaTeX is a simplified in-house converter; always run `validate` and inspect the PDF.
+6. MathType may split display equations into their own paragraph; use `fix_numbering`. Wide equations can still push numbers to the next line — split or scale them.
+
+## Design choices
+
+| Approach | Status | Reason |
+|---|---|---|
+| MathType official *Convert Equations* | not used | manual, unpredictable on long documents |
+| Word COM macro `MTCommand_TeXToggle` | ✅ main path | in-place replacement, keeps numbering, best quality |
+| Pure-Python OLE injection | ✅ degraded path | works without Word, handles tables |
+| In-house OMML → LaTeX | ✅ | avoids depending on Word to convert OMML; covers common structures |
+| `latex2mathml` + Office XSL | ✅ offline path | mature library + official XSL, stable |
+
+## Layout
+
+```
+src/docx2mathtype/
+  omml2tex.py           OMML → LaTeX text
+  sanitize_latex.py     aligned→matrix, CJK out, \mid→|, full-width symbols
+  convert.ps1           Word COM + MathType: text formulas → MathType objects
+  offline.py            offline: LaTeX/OMML → MathType OLE (pure Python)
+  fallback_omml.py      failed formulas → Word native equations (fallback)
+  fix_numbering.py      merge split numbers + rebuild right-aligned tab
+  renumber_chapters.py  chapter numbering (chapter-seq) + reference sync
+  postprocess.py        single-chapter (1.1) → (N-1)
+  validate.py           objects / OMath / markers / numbering
+  export_pdf.ps1        docx → PDF (visual check)
+skill/SKILL.md          AI agent workflow
+skill/references/       troubleshooting and conventions
+examples/               coursework (source/output/PDF), sample, generators
+tests/                  pure-Python unit tests
+```
+
+## License
+
+MIT.
