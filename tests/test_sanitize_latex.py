@@ -135,5 +135,28 @@ class TestSanitizeDocx(unittest.TestCase):
             os.remove(path)
 
 
+    def test_bare_display_env_wrapped_and_eqnarray_matrix(self):
+        body = (
+            r'<w:p><w:r><w:t>\begin{align}x&amp;=1 \\ y&amp;=2\end{align}</w:t></w:r>'
+            r'<w:r><w:tab/><w:t>(1)</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>\begin{equation}z=3\end{equation}</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\begin{eqnarray}a&amp;=&amp;b \\ c&amp;=&amp;d\end{eqnarray}$$</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertEqual(rep["bare_env_wrapped"], 2)
+            self.assertIn(r"$$\begin{matrix}x&=1 \\ y&=2\end{matrix}$$", texts[0])
+            self.assertIn("(1)", texts[0])
+            self.assertIn(r"$$z=3$$", texts[1])
+            self.assertIn(r"$$\begin{matrix}a&=&b \\ c&=&d\end{matrix}$$", texts[2])
+            cmds = {u["command"] for u in rep["unsupported_latex"]}
+            self.assertNotIn("alignat/eqnarray", cmds)
+            self.assertTrue(any("bare LaTeX environment" in w for w in rep["warnings"]))
+        finally:
+            os.remove(path)
+
+
 if __name__ == "__main__":
     unittest.main()

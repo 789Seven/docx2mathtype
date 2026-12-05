@@ -241,13 +241,13 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 | 矩阵（`matrix` / `bmatrix` / `pmatrix` / `vmatrix`）、分段（`cases`）、`array` | ✅ | ✅ | — |
 | 顶饰与叠置（`\hat` / `\bar` / `\vec` / `\dot` / `\ddot`、`\overset` / `\underset` / `\substack`） | ✅ | ✅ | — |
 | 字体命令（`\mathbf` / `\mathcal` / `\mathrm` / `\boldsymbol`） | ✅ | ✅ | — |
-| `\mid` 条件竖线 | ✅ | ✅ | `sanitize_latex` 自动归一化为 `\|` |
-| 多行环境（`aligned` / `split` / `gather` / `align` / `multline`） | ⚠️ | ⚠️ | 自动降级为 `matrix`，对齐语义丢失 |
+| `\mid` 条件竖线 | ✅ | ✅ | `sanitize_latex` 自动归一化为 `|` |
+| 多行环境（`aligned` / `split` / `gather` / `align` / `multline` / `eqnarray`） | ⚠️ | ⚠️ | 自动降级为 `matrix`，对齐语义丢失；裸环境（无 `$...$` / `\[...\]`）自动包装为 `$$...$$`，计入 `bare_env_wrapped` |
 | `\label` / `\nonumber` / `\notag` | ⚠️ | ⚠️ | 自动剥离，避免 MathType 报红 |
 | 中文 `\text{}` | ⚠️ | ✅ | 按原文语序移出公式；环境内跳过；整式纯中文显示式触发 `cjk_only_formula` 告警 |
 | 表格内公式 | ⚠️ | ✅ | Word 路径跳过，离线路径自动补转（字号固定 10pt） |
 | 编号排版 | ✅ | ✅ | 保留 / 单章 / 多章 `(2-1)` / 去编号；动态读取版心宽度设置 tab |
-| 扩展包与宏（`\ce{}`、`\SI{}`、`\newcommand`、`\def`、`\tag{}`、`alignat`、`eqnarray`） | ❌ | ❌ | 预检 `unsupported_latex` 拦截；强转入 MathType 会产生红字，由 `validate` 的 `red_error_objects` 检出并置 `ok: false` |
+| 扩展包与宏（`\ce{}`、`\SI{}`、`\newcommand`、`\def`、`\tag{}`、`alignat`） | ❌ | ❌ | 预检 `unsupported_latex` 拦截；强转入 MathType 会产生红字，由 `validate` 的 `red_error_objects` 检出并置 `ok: false` |
 
 ## 校验与目检
 

@@ -36,16 +36,18 @@ exclusive; `--offline` does not support `--renumber-chapter` or
 python -m docx2mathtype.sanitize_latex stage1.docx --json
 ```
 
-Rewrites `aligned` / `split` / `gather` / `align` / `multline` (and `*`
-variants) to `matrix` (alignment is lost but the formula renders), strips
-`\label{...}` / `\nonumber` / `\notag`, moves Chinese `\text{中文}` out of
-the formula in reading order (`cjk_skipped_in_env` skips environments such as
-`cases`; `cjk_only_formula` warns if a display formula becomes plain text),
-normalizes full-width `＄`, replaces `\mid` with `|`, and flags unsupported
-macros (`\ce{}`, `\SI{}`, `\newcommand`, `\def`, `\tag{}`, `alignat`,
-`eqnarray`) in `unsupported_latex`. Report `cjk_out_of_formula`,
-`cjk_skipped_in_env`, `cjk_only_formula`, `mid_normalized`, and
-`unsupported_latex` in the JSON output.
+Rewrites `aligned` / `split` / `gather` / `align` / `multline` / `eqnarray`
+(and `*` variants) to `matrix` (alignment is lost but the formula renders),
+strips `\label{...}` / `\nonumber` / `\notag`, wraps bare display environments
+that lack `$...$` / `\[...\]` delimiters as `$$...$$` (`bare_env_wrapped`),
+moves Chinese `\text{中文}` out of the formula in reading order
+(`cjk_skipped_in_env` skips environments such as `cases`; `cjk_only_formula`
+warns if a display formula becomes plain text), normalizes full-width `＄`,
+replaces `\mid` with `|`, and flags unsupported macros (`\ce{}`, `\SI{}`,
+`\newcommand`, `\def`, `\tag{}`, `alignat`) in `unsupported_latex`.
+Report `cjk_out_of_formula`, `cjk_skipped_in_env`, `cjk_only_formula`,
+`bare_env_wrapped`, `mid_normalized`, and `unsupported_latex` in the JSON
+output.
 
 ### 1. Inspect the input
 

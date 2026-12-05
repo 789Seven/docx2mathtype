@@ -37,8 +37,11 @@ from .io_utils import W_NS, para_w_text, read_docx_items, replace_para_span, wri
 W = W_NS
 
 MULTILINE_ENV_RE = re.compile(
-    r"\\(begin|end)\{(?:aligned\*?|split|gather\*?|align\*?|multline\*?)\}"
+    r"\\(begin|end)\{(?:aligned\*?|split|gather\*?|align\*?|multline\*?|eqnarray\*?)\}"
 )
+BARE_ENV_RE = re.compile(
+    r"\\begin\{(aligned\*?|align\*?|gather\*?|split|multline\*?|eqnarray\*?|equation\*?|displaymath)\}"
+    r".*?\\end\{\1\}", re.S)
 STRIP_CMD_RE = re.compile(r"\\label\{[^}]*\}|\\(?:nonumber|notag)(?![A-Za-z])")
 
 UNSUPPORTED_PATTERNS = (
@@ -47,7 +50,7 @@ UNSUPPORTED_PATTERNS = (
     (r"\newcommand", re.compile(r"\\(?:re)?newcommand\b")),
     (r"\def", re.compile(r"\\def\s*\\")),
     (r"\tag{}", re.compile(r"\\tag\s*\{")),
-    ("alignat/eqnarray", re.compile(r"\\begin\{(?:alignat\*?|eqnarray\*?)\}")),
+    ("alignat", re.compile(r"\\begin\{alignat\*?\}")),
 )
 
 DELIM_RE = re.compile(r"\uff04|[\\\uff3c]\uff3b|[\\\uff3c]\uff3d")
@@ -187,12 +190,31 @@ def _normalize_delimiters_in_para(p) -> dict[str, int]:
     return counts
 
 
+def _wrap_bare_envs(p, text: str) -> int:
+    """Wrap bare display environments (no ``$...$``/``\\[...\\]``) as display math."""
+    n = 0
+    for m in reversed(list(BARE_ENV_RE.finditer(text))):
+        env = m.group(1).rstrip("*")
+        inner = STRIP_CMD_RE.sub("", m.group(0))
+        if env in ("equation", "displaymath"):
+            body = re.sub(
+                r"\\begin\{(?:equation\*?|displaymath)\}|\\end\{(?:equation\*?|displaymath)\}",
+                "", inner)
+        else:
+            body = MULTILINE_ENV_RE.sub(
+                lambda em: f"\\{em.group(1)}{{matrix}}", inner)
+        if replace_para_span(p, m.start(), m.end(), f"$${body}$$"):
+            n += 1
+    return n
+
+
 def sanitize(docx: str) -> dict:
     items = read_docx_items(docx)
     root = etree.fromstring(items["word/document.xml"])
 
     counts: dict[str, int] = {}
     cjk_moved = mid_replaced = cjk_skipped_in_env = cjk_only_formula = 0
+    bare_env_wrapped = 0
     unsupported: list[dict] = []
     warnings: list[str] = []
 
@@ -202,6 +224,11 @@ def sanitize(docx: str) -> dict:
             counts[k] = counts.get(k, 0) + v
 
         text = para_w_text(p)
+        if "$" not in text and "\\[" not in text:
+            wrapped = _wrap_bare_envs(p, text)
+            if wrapped:
+                bare_env_wrapped += wrapped
+                text = para_w_text(p)
         if "$" not in text and "\\[" not in text:
             continue
 
@@ -254,6 +281,11 @@ def sanitize(docx: str) -> dict:
             "that MathType renders as red error text"
         )
 
+    if bare_env_wrapped:
+        warnings.append(
+            f"{bare_env_wrapped} bare LaTeX environment(s) wrapped as display math "
+            "(no $...$/\\[...\\] delimiters found)")
+
     items["word/document.xml"] = etree.tostring(
         root, xml_declaration=True, encoding="UTF-8", standalone=True)
     write_docx_atomic(docx, items)
@@ -262,6 +294,7 @@ def sanitize(docx: str) -> dict:
         "cjk_out_of_formula": cjk_moved,
         "cjk_skipped_in_env": cjk_skipped_in_env,
         "cjk_only_formula": cjk_only_formula,
+        "bare_env_wrapped": bare_env_wrapped,
         "mid_normalized": mid_replaced,
         "unsupported_latex": unsupported,
         "warnings": warnings,

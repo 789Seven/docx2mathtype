@@ -231,13 +231,13 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 | Matrices (`matrix` / `bmatrix` / `pmatrix` / `vmatrix`), `cases`, `array` | ✅ | ✅ | — |
 | Accents & stacking (`\hat` / `\bar` / `\vec` / `\dot` / `\ddot`, `\overset` / `\underset` / `\substack`) | ✅ | ✅ | — |
 | Font commands (`\mathbf` / `\mathcal` / `\mathrm` / `\boldsymbol`) | ✅ | ✅ | — |
-| `\mid` conditional bar | ✅ | ✅ | Normalized to `\|` by `sanitize_latex` |
-| Multi-line environments (`aligned` / `split` / `gather` / `align` / `multline`) | ⚠️ | ⚠️ | Rewritten to `matrix`; alignment semantics lost |
+| `\mid` conditional bar | ✅ | ✅ | Normalized to `|` by `sanitize_latex` |
+| Multi-line environments (`aligned` / `split` / `gather` / `align` / `multline` / `eqnarray`) | ⚠️ | ⚠️ | Rewritten to `matrix`; alignment semantics lost. Bare environments without `$...$` / `\[...\]` are wrapped as display math (`bare_env_wrapped`) |
 | `\label` / `\nonumber` / `\notag` | ⚠️ | ⚠️ | Stripped before conversion |
 | Chinese `\text{}` | ⚠️ | ✅ | Moved out in reading order; skipped inside environments; CJK-only display formulas trigger `cjk_only_formula` warning |
 | Table cells | ⚠️ | ✅ | Skipped in Word path, filled by offline path (10 pt) |
 | Numbering | ✅ | ✅ | Keep / single / multi-chapter `(2-1)` / strip; dynamic tab stops from section width |
-| Unsupported macros/packages (`\ce{}`, `\SI{}`, `\newcommand`, `\def`, `\tag{}`, `alignat`, `eqnarray`) | ❌ | ❌ | Flagged by preflight `unsupported_latex`; MathType renders red error text, caught by `red_error_objects` (`ok: false`) |
+| Unsupported macros/packages (`\ce{}`, `\SI{}`, `\newcommand`, `\def`, `\tag{}`, `alignat`) | ❌ | ❌ | Flagged by preflight `unsupported_latex`; MathType renders red error text, caught by `red_error_objects` (`ok: false`) |
 
 ## Validation and visual check
 
