@@ -27,6 +27,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $startedAt = Get-Date
+$ChunkSize = [Math]::Max(1, $ChunkSize)
 $word = $null
 $doc = $null
 $nConv = 0
@@ -153,6 +154,10 @@ function Convert-Paragraph([int]$pi) {
         else {
             $script:nFail += 1
             $errors.Add("object count mismatch (display \\[...\\])")
+            $searchFrom = $q1 + 2
+            $guardB += 1
+            if ($guardB -gt 200) { break }
+            continue
         }
         $para = $doc.Paragraphs.Item($pi)
         $pStart = $para.Range.Start

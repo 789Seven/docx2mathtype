@@ -157,6 +157,24 @@ class TestSanitizeDocx(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_mixed_inline_and_bare_env_and_delimited_equation_wrapper(self):
+        body = (
+            r'<w:p><w:r><w:t>设 $x$ 满足 \begin{align}x&amp;=1 \\ y&amp;=2\end{align}</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\begin{equation}z=3\end{equation}$$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>\begin{equation}\begin{split}a&amp;=b \\ &amp;=c\end{split}\end{equation}</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertEqual(rep["bare_env_wrapped"], 2)
+            self.assertGreaterEqual(rep["total"], 2)
+            self.assertEqual(texts[0], r"设 $x$ 满足 $$\begin{matrix}x&=1 \\ y&=2\end{matrix}$$")
+            self.assertEqual(texts[1], r"$$z=3$$")
+            self.assertEqual(texts[2], r"$$\begin{matrix}a&=b \\ &=c\end{matrix}$$")
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

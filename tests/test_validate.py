@@ -5,11 +5,14 @@ import struct
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 from docx2mathtype.validate import (
     count_latex_markers,
     count_latex_residue,
     count_omath_outside_fallback,
+    inspect_png_red,
+    text_equation_numbers,
     validate,
 )
 
@@ -43,7 +46,19 @@ def _build_wmf(rgb: tuple[int, int, int], text: str) -> bytes:
     return placeable + std_hdr + body
 
 
-def _write_wmf_docx(wmf_bytes: bytes) -> str:
+def _build_png(rgb: tuple[int, int, int]) -> bytes:
+    """Build a minimal 2x2 8-bit RGB PNG with the given pixel color."""
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+    row = b"\x00" + bytes(rgb) * 2
+    idat = zlib.compress(row * 2)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def _write_media_docx(media_name: str, media_bytes: bytes) -> str:
     doc_xml = (
         f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         f'<w:document xmlns:w="{W}" xmlns:o="{O}" xmlns:v="{V}" xmlns:r="{R}">'
@@ -55,9 +70,9 @@ def _write_wmf_docx(wmf_bytes: bytes) -> str:
     rels_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rIdImg1" '
+        f'<Relationship Id="rIdImg1" '
         'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
-        'Target="media/image1.wmf"/>'
+        f'Target="media/{media_name}"/>'
         '</Relationships>'
     )
     fd, path = tempfile.mkstemp(suffix=".docx")
@@ -69,8 +84,12 @@ def _write_wmf_docx(wmf_bytes: bytes) -> str:
         )
         z.writestr("word/document.xml", doc_xml)
         z.writestr("word/_rels/document.xml.rels", rels_xml)
-        z.writestr("word/media/image1.wmf", wmf_bytes)
+        z.writestr(f"word/media/{media_name}", media_bytes)
     return path
+
+
+def _write_wmf_docx(wmf_bytes: bytes) -> str:
+    return _write_media_docx("image1.wmf", wmf_bytes)
 
 
 class TestOmathCounting(unittest.TestCase):
@@ -111,6 +130,11 @@ class TestLatexDetection(unittest.TestCase):
         xml = f'<w:document xmlns:w="{W}"><w:body><w:p><w:r><w:t>price \\$100 to \\$200</w:t></w:r></w:p></w:body></w:document>'
         self.assertEqual(count_latex_markers(xml), 0)
 
+    def test_currency_prose_not_counted(self):
+        xml = (f'<w:document xmlns:w="{W}"><w:body><w:p><w:r>'
+               '<w:t>价格 $100 到 $200</w:t></w:r></w:p></w:body></w:document>')
+        self.assertEqual(count_latex_markers(xml), 0)
+
 
 class TestWmfRedErrorDetection(unittest.TestCase):
     def test_black_wmf_passes_validation(self):
@@ -132,6 +156,48 @@ class TestWmfRedErrorDetection(unittest.TestCase):
             self.assertTrue(any("red error text" in e for e in rep["errors"]))
         finally:
             os.remove(path)
+
+    def test_intentional_red_math_warns_without_failing(self):
+        path = _write_wmf_docx(_build_wmf((255, 0, 0), "x+1"))
+        try:
+            rep = validate(path)
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(rep["red_error_objects"], 0)
+            self.assertEqual(rep["red_colored_objects"], 1)
+            self.assertTrue(any("red-colored" in w for w in rep["warnings"]))
+        finally:
+            os.remove(path)
+
+    def test_png_preview_red_pixels_detected(self):
+        black_path = _write_media_docx("image1.png", _build_png((0, 0, 0)))
+        red_path = _write_media_docx("image1.png", _build_png((240, 10, 10)))
+        try:
+            self.assertTrue(validate(black_path)["ok"])
+            rep = validate(red_path)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["red_error_objects"], 1)
+        finally:
+            for p in (black_path, red_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_palette_png_is_unchecked_not_clean(self):
+        def chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0)  # palette
+        data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+        self.assertIsNone(inspect_png_red(data))
+
+    def test_text_equation_numbers_ignores_inline_prose(self):
+        xml = (
+            f'<w:document xmlns:w="{W}"><w:body>'
+            '<w:p><w:r><w:object/></w:r><w:r><w:tab/><w:t>(1)</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>说明 </w:t></w:r><w:r><w:object/></w:r><w:r><w:t> 见条目 (1)</w:t></w:r></w:p>'
+            '</w:body></w:document>'
+        )
+        self.assertEqual(text_equation_numbers(xml), ["1"])
 
 
 if __name__ == "__main__":

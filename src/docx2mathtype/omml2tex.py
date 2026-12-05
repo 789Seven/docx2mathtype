@@ -15,6 +15,7 @@ MathML -> LaTeX: a small built-in converter (no extra dependency)
 from __future__ import annotations
 
 import os
+import re
 
 from lxml import etree
 
@@ -110,13 +111,42 @@ def _map_token(text: str) -> str:
     return text
 
 
+_CTRL_WORD_RE = re.compile(r"\\[A-Za-z]+$")
+
+
+def _join_latex(parts: list[str]) -> str:
+    """Join LaTeX fragments, inserting a space when a control word would swallow
+    the following letter (``a\\timesb`` -> ``a\\times b``)."""
+    out = ""
+    for part in parts:
+        if out and part and _CTRL_WORD_RE.search(out) and part[0].isalpha():
+            out += " "
+        out += part
+    return out
+
+
+def _unwrap_outer_braces(s: str) -> str:
+    if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+        depth = 0
+        for idx, ch in enumerate(s):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    return s
+        if depth == 0:
+            return s[1:-1]
+    return s
+
+
 def mathml_to_latex(el) -> str:
     """Small MathML -> LaTeX converter covering the structures OMML emits."""
     tag = _local(el)
     kids = list(el)
 
     if tag in ("math", "mrow", "mpadded", "mstyle", "mphantom", "semantics"):
-        return "".join(mathml_to_latex(c) for c in kids)
+        return _join_latex([mathml_to_latex(c) for c in kids])
 
     if tag == "mi":
         text = (el.text or "").strip()
@@ -146,7 +176,7 @@ def mathml_to_latex(el) -> str:
                                    mathml_to_latex(kids[1]))
 
     if tag == "msqrt":
-        return r"\sqrt{%s}" % "".join(mathml_to_latex(c) for c in kids)
+        return r"\sqrt{%s}" % _join_latex([mathml_to_latex(c) for c in kids])
 
     if tag == "mroot" and len(kids) == 2:
         return r"\sqrt[%s]{%s}" % (mathml_to_latex(kids[1]),
@@ -161,7 +191,7 @@ def mathml_to_latex(el) -> str:
                               mathml_to_latex(kids[1]))
 
     if tag == "msubsup" and len(kids) == 3:
-        base = mathml_to_latex(kids[0]).strip("{}")
+        base = _unwrap_outer_braces(mathml_to_latex(kids[0]))
         sub = mathml_to_latex(kids[1])
         sup = mathml_to_latex(kids[2])
         if base in (r"\sum", r"\int", r"\prod", r"\lim"):
@@ -170,7 +200,7 @@ def mathml_to_latex(el) -> str:
 
     if tag in ("munder", "mover", "munderover"):
         base_raw = mathml_to_latex(kids[0])
-        base = base_raw.strip("{}")
+        base = _unwrap_outer_braces(base_raw)
         if tag == "mover" and len(kids) == 2:
             over_raw = (kids[1].text or "").strip() or mathml_to_latex(kids[1]).strip()
             if over_raw in _ACCENTS_OVER:
@@ -178,10 +208,18 @@ def mathml_to_latex(el) -> str:
             if over_raw in _BAR_OVER:
                 cmd = "bar" if len(base) <= 1 or base.startswith("\\") else "overline"
                 return r"\%s{%s}" % (cmd, base)
+            over_tex = mathml_to_latex(kids[1]).strip()
+            if base in (r"\sum", r"\int", r"\prod", r"\lim"):
+                return f"{base}^{{{over_tex}}}"
+            return r"\overset{%s}{%s}" % (over_tex, base)
         if tag == "munder" and len(kids) == 2:
             under_raw = (kids[1].text or "").strip() or mathml_to_latex(kids[1]).strip()
             if under_raw in _BAR_UNDER:
                 return r"\underline{%s}" % base
+            under_tex = mathml_to_latex(kids[1]).strip()
+            if base in (r"\sum", r"\int", r"\prod", r"\lim"):
+                return f"{base}_{{{under_tex}}}"
+            return r"\underset{%s}{%s}" % (under_tex, base)
 
         sub = mathml_to_latex(kids[1]) if len(kids) >= 2 else ""
         sup = mathml_to_latex(kids[2]) if len(kids) >= 3 else ""
@@ -251,13 +289,22 @@ def collect_unknown_tags(root) -> list[str]:
     return sorted(unknown)
 
 
+def _in_fallback(el) -> bool:
+    parent = el.getparent()
+    while parent is not None:
+        if _local(parent) == "Fallback":
+            return True
+        parent = parent.getparent()
+    return False
+
+
 def convert_docx(src: str, dst: str) -> dict:
     """Rewrite all OMML equations in ``src`` as LaTeX text, saving to ``dst``."""
     to_mathml = _load_omml_to_mathml()
     items = read_docx_items(src)
 
     root = etree.fromstring(items["word/document.xml"])
-    equations = root.findall(f".//{{{M_NS}}}oMath")
+    equations = [eq for eq in root.findall(f".//{{{M_NS}}}oMath") if not _in_fallback(eq)]
     n_inline = n_display = n_fail = 0
     unknown_all = set()
     for eq in equations:

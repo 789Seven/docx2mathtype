@@ -50,6 +50,21 @@ class TestMathmlToLatex(unittest.TestCase):
         el = mml("<mi>sin</mi>")
         self.assertEqual(mathml_to_latex(el), r"\mathrm{sin}")
 
+    def test_subsup_multi_letter_function_not_truncated(self):
+        el = mml("<msubsup><mi>min</mi><mi>x</mi><mn>2</mn></msubsup>")
+        self.assertEqual(mathml_to_latex(el), r"{\mathrm{min}}_{x}^{2}")
+
+    def test_control_words_do_not_swallow_following_letters(self):
+        cases = (
+            ("<mi>a</mi><mo>\u00d7</mo><mi>b</mi>", r"a\times b"),
+            ("<mi>x</mi><mo>\u2208</mo><mi>A</mi>", r"x\in A"),
+            ("<mo>\u2202</mo><mi>f</mi>", r"\partial f"),
+            ("<mi>\u03b1</mi><mi>x</mi>", r"\alpha x"),
+            ("<mo>\u2202</mo><mo>\u03b1</mo>", r"\partial\alpha"),
+        )
+        for body, expected in cases:
+            self.assertEqual(mathml_to_latex(mml(body)), expected)
+
     def test_accents_and_overline(self):
         self.assertEqual(mathml_to_latex(mml("<mover><mi>x</mi><mo>^</mo></mover>")), r"\hat{x}")
         self.assertEqual(mathml_to_latex(mml("<mover><mi>x</mi><mo>¯</mo></mover>")), r"\bar{x}")
@@ -63,6 +78,53 @@ class TestMathmlToLatex(unittest.TestCase):
     def test_extended_operators_and_greek(self):
         el = mml("<mrow><mo>\u2202</mo><mi>\u03b1</mi><mo>\u2248</mo><mi>\u03a9</mi></mrow>")
         self.assertEqual(mathml_to_latex(el), r"\partial\alpha\approx\Omega")
+
+    def test_overset_underset_and_two_child_big_op(self):
+        self.assertEqual(
+            mathml_to_latex(mml("<mover><mo>=</mo><mi>def</mi></mover>")),
+            r"\overset{\mathrm{def}}{=}",
+        )
+        self.assertEqual(
+            mathml_to_latex(mml("<mover><mo>\u2211</mo><mi>n</mi></mover>")),
+            r"\sum^{n}",
+        )
+        self.assertEqual(
+            mathml_to_latex(mml("<munder><mi>min</mi><mi>i</mi></munder>")),
+            r"\underset{i}{\mathrm{min}}",
+        )
+
+    def test_convert_docx_skips_mc_fallback_omath(self):
+        xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="{W}" xmlns:m="{M}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+          <w:body>
+            <w:p>
+              <mc:AlternateContent>
+                <mc:Choice Requires="v"><w:r><w:object/></w:r></mc:Choice>
+                <mc:Fallback><m:oMath><m:r><m:t>a</m:t></m:r></m:oMath></mc:Fallback>
+              </mc:AlternateContent>
+            </w:p>
+            <w:p>
+              <m:oMath><m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f></m:oMath>
+            </w:p>
+          </w:body>
+        </w:document>"""
+        fd, src = tempfile.mkstemp(suffix=".docx")
+        os.close(fd)
+        fd2, dst = tempfile.mkstemp(suffix=".docx")
+        os.close(fd2)
+        try:
+            with zipfile.ZipFile(src, "w") as z:
+                z.writestr("word/document.xml", xml)
+            with mock.patch("docx2mathtype.omml2tex.find_omml2mml_xsl", side_effect=FileNotFoundError("no xsl")):
+                rep = convert_docx(src, dst)
+            self.assertEqual(rep["omml_total"], 1)
+            self.assertEqual(rep["converted_inline"], 1)
+            out_xml = zipfile.ZipFile(dst).read("word/document.xml").decode("utf-8")
+            self.assertIn("<mc:Fallback><m:oMath>", out_xml)
+        finally:
+            for p in (src, dst):
+                if os.path.exists(p):
+                    os.remove(p)
 
     def test_convert_docx_pure_python_fallback_without_xsl(self):
         xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

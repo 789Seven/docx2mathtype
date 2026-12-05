@@ -261,10 +261,12 @@ python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('o
 
 `validate` 报告新增字段：
 
-- `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` 缓存预览图中的红色文本绘制记录（MathType 不识别 `\ce{}`、`\SI{}` 等命令时会建出 OLE 对象但内含红字），一旦大于 0 直接判定 `ok: false`，消除假阳性。已用真实 MathType 7 样本验证：`\ce{H2O}`、`\SI{10}{\metre}` 被准确检出，正常分式未误报。
+- `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` / `.png` 缓存预览图中的红色绘制记录（MathType 不识别 `\ce{}`、`\SI{}` 等命令时会建出 OLE 对象但内含红字），一旦大于 0 直接判定 `ok: false`，消除假阳性。已用真实 MathType 7 样本验证：`\ce{H2O}`、`\SI{10}{\metre}` 被准确检出，正常分式未误报。
+- `red_colored_objects`：红色但不含反斜杠的文本（可能是用户有意使用 `\color{red}`），只给 **warning**，不判失败。
+- `unchecked_previews`：没有预览图、或 PNG 不是 8-bit RGB/RGBA（如调色板/16-bit/交错）而无法检查的对象数；离线生成的表格对象通常计入这里。
 - `cross_references`：统计 `word_ref_fields`、`resolved` / `broken`（`broken_targets`）与 `mathtype_refs` / `gotobutton`；断链给 **warning**，转换后请按 `Ctrl+A → F9` 刷新。
 
-`sanitize_latex` 报告新增字段：`cjk_skipped_in_env`（环境内中文跳过数）、`cjk_only_formula`（纯中文显示式告警数）、`unsupported_latex`（转换前识别的不支持宏包/命令列表）。
+`sanitize_latex` 报告新增字段：`cjk_skipped_in_env`（环境内中文跳过数）、`cjk_only_formula`（纯中文显示式告警数）、`bare_env_wrapped`（裸环境包装数）、`unsupported_latex`（转换前识别的不支持宏包/命令列表）。
 
 PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存损坏；正常应看到完整公式。重点看公式居中、编号右对齐、分式/上下限是否被压扁、公式字号与正文是否协调。
 

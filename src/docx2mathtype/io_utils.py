@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import zipfile
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+_CURRENCY_RE = re.compile(r"^\d+(?:\.\d+)?\s+[^=+\-*/^_{}()<>\\]")
+
+
+def is_likely_currency(tex: str) -> bool:
+    """Mirror convert.ps1's Test-LikelyCurrency for text between two ``$``.
+
+    ``$100 to $200`` must stay prose; ``$x + 1$`` must stay a formula.
+    """
+    if not tex:
+        return True
+    if tex[0].isspace() or tex[-1].isspace():
+        return True
+    return bool(_CURRENCY_RE.match(tex))
 
 
 def read_docx_items(path: str) -> dict[str, bytes]:

@@ -130,11 +130,18 @@ def run_pipeline(
         )
 
     is_offline = use_offline or (sys.platform != "win32")
+    if is_offline and resume:
+        raise ValueError("--resume is only supported in Word mode")
     if is_offline and (renumber_chapter > 0 or strip_numbering):
         raise ValueError(
             "--renumber-chapter and --strip-numbering are not supported in offline mode "
             "(use --chapters or Word mode)"
         )
+
+    progress_doc = out_abs + ".progress.docx"
+    progress_json = out_abs + ".progress.json"
+    if resume and (not os.path.isfile(progress_doc) or not os.path.isfile(progress_json)):
+        raise ValueError(f"resume files not found: {progress_doc} / {progress_json}")
 
     xml = read_docx_items(in_abs)["word/document.xml"].decode("utf-8")
     omath_body, _ = validate.count_omath_outside_fallback(xml)
@@ -146,35 +153,51 @@ def run_pipeline(
         "steps": {},
     }
 
-    tmp_dir = tempfile.mkdtemp(prefix="docx2mt_cli_")
-    try:
-        stage = os.path.join(tmp_dir, "stage.docx")
-        if not is_offline and omath_body > 0:
-            report["steps"]["omml2tex"] = omml2tex.convert_docx(in_abs, stage)
-        else:
-            shutil.copy2(in_abs, stage)
+    if resume:
+        report["steps"]["resume"] = {"progress_doc": progress_doc}
+        ps_rep = _run_ps_convert(
+            in_abs,
+            out_abs,
+            renumber_chapter=renumber_chapter,
+            strip_numbering=strip_numbering,
+            chunk_size=chunk_size,
+            resume=True,
+        )
+        report["steps"]["convert"] = ps_rep
+        if tables and ps_rep.get("skipped_in_table", 0) > 0:
+            report["steps"]["offline_tables"] = offline.offline_convert(out_abs)
+        if fallback_on_fail and ps_rep.get("failed", 0) > 0:
+            report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
+    else:
+        tmp_dir = tempfile.mkdtemp(prefix="docx2mt_cli_")
+        try:
+            stage = os.path.join(tmp_dir, "stage.docx")
+            if not is_offline and omath_body > 0:
+                report["steps"]["omml2tex"] = omml2tex.convert_docx(in_abs, stage)
+            else:
+                shutil.copy2(in_abs, stage)
 
-        report["steps"]["sanitize"] = sanitize_latex.sanitize(stage)
+            report["steps"]["sanitize"] = sanitize_latex.sanitize(stage)
 
-        if is_offline:
-            shutil.copy2(stage, out_abs)
-            report["steps"]["offline"] = offline.offline_convert(out_abs)
-        else:
-            ps_rep = _run_ps_convert(
-                stage,
-                out_abs,
-                renumber_chapter=renumber_chapter,
-                strip_numbering=strip_numbering,
-                chunk_size=chunk_size,
-                resume=resume,
-            )
-            report["steps"]["convert"] = ps_rep
-            if tables and ps_rep.get("skipped_in_table", 0) > 0:
-                report["steps"]["offline_tables"] = offline.offline_convert(out_abs)
-            if fallback_on_fail and ps_rep.get("failed", 0) > 0:
-                report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+            if is_offline:
+                shutil.copy2(stage, out_abs)
+                report["steps"]["offline"] = offline.offline_convert(out_abs)
+            else:
+                ps_rep = _run_ps_convert(
+                    stage,
+                    out_abs,
+                    renumber_chapter=renumber_chapter,
+                    strip_numbering=strip_numbering,
+                    chunk_size=chunk_size,
+                    resume=False,
+                )
+                report["steps"]["convert"] = ps_rep
+                if tables and ps_rep.get("skipped_in_table", 0) > 0:
+                    report["steps"]["offline_tables"] = offline.offline_convert(out_abs)
+                if fallback_on_fail and ps_rep.get("failed", 0) > 0:
+                    report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if renumber_chapter > 0 and not is_offline:
         items = read_docx_items(out_abs)

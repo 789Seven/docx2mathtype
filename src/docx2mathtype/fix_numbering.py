@@ -39,24 +39,19 @@ def _has_equation(p) -> bool:
                 or p.findall(f".//{{{M}}}oMath"))
 
 
-def page_tab_stops(root) -> tuple[int, int]:
-    """Compute (center, right) tab stop twips from body <w:sectPr>."""
-    body = root.find(f"{{{W}}}body")
-    if body is None:
-        return 4510, 9020
-    sect = body.find(f"{{{W}}}sectPr")
+def _tab_stops_from_sectpr(sect) -> tuple[int, int] | None:
     if sect is None:
-        return 4510, 9020
+        return None
     pg_sz = sect.find(f"{{{W}}}pgSz")
     pg_mar = sect.find(f"{{{W}}}pgMar")
     if pg_sz is None or pg_mar is None:
-        return 4510, 9020
+        return None
     try:
         w = int(pg_sz.get(f"{{{W}}}w") or 11906)
         left = int(pg_mar.get(f"{{{W}}}left") or 1440)
         right = int(pg_mar.get(f"{{{W}}}right") or 1440)
     except ValueError:
-        return 4510, 9020
+        return None
     content_w = max(2000, w - left - right)
     cols = sect.find(f"{{{W}}}cols")
     if cols is not None:
@@ -68,6 +63,53 @@ def page_tab_stops(root) -> tuple[int, int]:
         if num_cols >= 2:
             content_w = max(1000, (content_w - (num_cols - 1) * col_space) // num_cols)
     return content_w // 2, content_w
+
+
+def page_tab_stops(root) -> tuple[int, int]:
+    """Compute (center, right) tab stop twips from body <w:sectPr>."""
+    body = root.find(f"{{{W}}}body")
+    if body is None:
+        return 4510, 9020
+    return _tab_stops_from_sectpr(body.find(f"{{{W}}}sectPr")) or (4510, 9020)
+
+
+def _iter_paras_with_tab_stops(body, default_stops: tuple[int, int]):
+    """Yield (para, (center_pos, right_pos)) respecting per-section <w:sectPr>."""
+    pending: list = []
+    for child in body:
+        if child.tag == f"{{{W}}}p":
+            pending.append(child)
+            ppr = child.find(f"{{{W}}}pPr")
+            sect = ppr.find(f"{{{W}}}sectPr") if ppr is not None else None
+            if sect is not None:
+                stops = _tab_stops_from_sectpr(sect) or default_stops
+                for p in pending:
+                    yield p, stops
+                pending = []
+        else:
+            for p in child.iter(f"{{{W}}}p"):
+                pending.append(p)
+    for p in pending:
+        yield p, default_stops
+
+
+def _find_number_run(p, number: str):
+    """Find the first <w:r> starting the trailing equation number (even if split)."""
+    runs = p.findall(f"{{{W}}}r")
+    target = None
+    for r in runs:
+        rt = "".join(t.text or "" for t in r.findall(f"{{{W}}}t"))
+        if number in rt:
+            target = r
+    if target is not None:
+        return target
+    tail = ""
+    for r in reversed(runs):
+        rt = "".join(t.text or "" for t in r.findall(f"{{{W}}}t"))
+        tail = rt + tail
+        if number in tail:
+            return r
+    return None
 
 
 def _fix_root(root) -> dict:
@@ -186,10 +228,10 @@ def collapse_duplicate_tabs(para, target) -> int:
 
 def _ensure_tabs_root(root) -> dict:
     body = root.find(f"{{{W}}}body")
-    center_pos, right_pos = page_tab_stops(root)
+    default_stops = page_tab_stops(root)
     tabs_added = tabs_collapsed = 0
 
-    for p in body.iter(f"{{{W}}}p"):
+    for p, (center_pos, right_pos) in _iter_paras_with_tab_stops(body, default_stops):
         if is_in_table(p):
             continue
         if not _has_equation(p):
@@ -202,11 +244,7 @@ def _ensure_tabs_root(root) -> dict:
         if text[:m.start()].strip():
             continue
         number = m.group(1)
-        target = None
-        for r in p.findall(f"{{{W}}}r"):
-            rt = "".join(t.text or "" for t in r.findall(f"{{{W}}}t"))
-            if number in rt:
-                target = r
+        target = _find_number_run(p, number)
         if target is None:
             continue
 

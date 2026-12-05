@@ -1,9 +1,12 @@
 """Pre-sanitize LaTeX text in a docx before MathType conversion.
 
 Operations:
-  * ``aligned`` / ``split`` / ``gather`` / ``align`` / ``multline`` (and ``*``
-    variants) -> ``matrix`` (MathType's TeX toggle cannot parse those multi-line
-    environments; alignment is lost but the formula renders);
+  * ``aligned`` / ``split`` / ``gather`` / ``align`` / ``multline`` / ``eqnarray``
+    (and ``*`` variants) -> ``matrix`` (MathType's TeX toggle cannot parse
+    those multi-line environments; alignment is lost but the formula renders),
+    and ``equation`` / ``displaymath`` wrappers are unwrapped;
+  * bare display environments without ``$...$``/``\\[...\\]`` delimiters are
+    wrapped as ``$$...$$`` even when the same paragraph also has inline math;
   * strip non-visual ``\\label{...}``, ``\\nonumber``, ``\\notag`` inside
     formulas;
   * full-width formula delimiters (``＄`` -> ``$``, ``\\［`` / ``\\］`` ->
@@ -17,8 +20,7 @@ Operations:
   * ``\\mid`` -> ``|`` inside formulas (MathType renders ``\\mid`` as a bar
     followed by an unbalanced space, e.g. ``P(A| B)``);
   * preflight warning for unsupported macros/packages such as ``\\ce{}``,
-    ``\\SI{}``, ``\\newcommand``, ``\\def``, ``\\tag{}``, ``alignat``, and
-    ``eqnarray``.
+    ``\\SI{}``, ``\\newcommand``, ``\\def``, ``\\tag{}``, and ``alignat``.
 
 Usage:
     python -m docx2mathtype.sanitize_latex document.docx [--json]
@@ -32,13 +34,15 @@ import re
 
 from lxml import etree
 
-from .io_utils import W_NS, para_w_text, read_docx_items, replace_para_span, write_docx_atomic
+from .io_utils import (W_NS, is_likely_currency, para_w_text,
+                       read_docx_items, replace_para_span, write_docx_atomic)
 
 W = W_NS
 
 MULTILINE_ENV_RE = re.compile(
     r"\\(begin|end)\{(?:aligned\*?|split|gather\*?|align\*?|multline\*?|eqnarray\*?)\}"
 )
+EQUATION_WRAPPER_RE = re.compile(r"\\(?:begin|end)\{(?:equation\*?|displaymath)\}")
 BARE_ENV_RE = re.compile(
     r"\\begin\{(aligned\*?|align\*?|gather\*?|split|multline\*?|eqnarray\*?|equation\*?|displaymath)\}"
     r".*?\\end\{\1\}", re.S)
@@ -192,17 +196,15 @@ def _normalize_delimiters_in_para(p) -> dict[str, int]:
 
 def _wrap_bare_envs(p, text: str) -> int:
     """Wrap bare display environments (no ``$...$``/``\\[...\\]``) as display math."""
+    existing = [(fm.start(), fm.end()) for fm in FORMULA_RE.finditer(text)]
     n = 0
     for m in reversed(list(BARE_ENV_RE.finditer(text))):
-        env = m.group(1).rstrip("*")
+        if any(not (m.end() <= s or m.start() >= e) for s, e in existing):
+            continue
         inner = STRIP_CMD_RE.sub("", m.group(0))
-        if env in ("equation", "displaymath"):
-            body = re.sub(
-                r"\\begin\{(?:equation\*?|displaymath)\}|\\end\{(?:equation\*?|displaymath)\}",
-                "", inner)
-        else:
-            body = MULTILINE_ENV_RE.sub(
-                lambda em: f"\\{em.group(1)}{{matrix}}", inner)
+        inner = EQUATION_WRAPPER_RE.sub("", inner)
+        body = MULTILINE_ENV_RE.sub(
+            lambda em: f"\\{em.group(1)}{{matrix}}", inner).strip()
         if replace_para_span(p, m.start(), m.end(), f"$${body}$$"):
             n += 1
     return n
@@ -224,7 +226,7 @@ def sanitize(docx: str) -> dict:
             counts[k] = counts.get(k, 0) + v
 
         text = para_w_text(p)
-        if "$" not in text and "\\[" not in text:
+        if r"\begin{" in text:
             wrapped = _wrap_bare_envs(p, text)
             if wrapped:
                 bare_env_wrapped += wrapped
@@ -236,6 +238,8 @@ def sanitize(docx: str) -> dict:
         for m in reversed(matches):
             raw_formula = m.group(0)
             is_display = m.group(1) is not None or m.group(2) is not None
+            if not is_display and is_likely_currency((m.group(3) or "").strip()):
+                continue
             updated = raw_formula
 
             def _env_repl(em):
@@ -250,6 +254,7 @@ def sanitize(docx: str) -> dict:
                 counts[tok] = counts.get(tok, 0) + 1
                 return ""
 
+            updated = EQUATION_WRAPPER_RE.sub(_strip_repl, updated)
             updated = STRIP_CMD_RE.sub(_strip_repl, updated)
 
             updated, n_mid = normalize_mid(updated)
@@ -298,7 +303,7 @@ def sanitize(docx: str) -> dict:
         "mid_normalized": mid_replaced,
         "unsupported_latex": unsupported,
         "warnings": warnings,
-        "total": sum(counts.values()) + cjk_moved + mid_replaced,
+        "total": sum(counts.values()) + cjk_moved + mid_replaced + bare_env_wrapped,
     }
 
 

@@ -251,10 +251,12 @@ python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('o
 
 Validation report highlights:
 
-- `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` preview images linked to MathType OLE objects for red text draws (MathType emits red error text for unrecognized commands such as `\ce{}` or `\SI{}`). Any hit fails validation (`ok: false`), eliminating false positives. Verified against real MathType 7 samples: `\ce{H2O}` and `\SI{10}{\metre}` are caught, while a normal fraction is not misreported.
+- `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` / `.png` preview images linked to MathType OLE objects for red draws (MathType emits red error text for unrecognized commands such as `\ce{}` or `\SI{}`). Any hit fails validation (`ok: false`), eliminating false positives. Verified against real MathType 7 samples: `\ce{H2O}` and `\SI{10}{\metre}` are caught, while a normal fraction is not misreported.
+- `red_colored_objects`: red text without a backslash (possibly intentional `\color{red}`); emits a **warning** only.
+- `unchecked_previews`: objects without a preview image, or PNGs outside the 8-bit RGB/RGBA subset (palette/16-bit/interlaced); offline table objects usually land here.
 - `cross_references`: counts `word_ref_fields`, `resolved` / `broken` (`broken_targets`), and `mathtype_refs` / `gotobutton`. Broken references emit warnings; refresh with `Ctrl+A → F9` after conversion.
 
-`sanitize_latex` also reports `cjk_skipped_in_env`, `cjk_only_formula`, and `unsupported_latex`.
+`sanitize_latex` also reports `cjk_skipped_in_env`, `cjk_only_formula`, `bare_env_wrapped`, and `unsupported_latex`.
 
 An OLE object in the PDF is drawn from MathType's cached metafile: a blank box means a broken cache. Check centering, right-aligned numbers, flattened fractions/limits, and equation size against body text.
 

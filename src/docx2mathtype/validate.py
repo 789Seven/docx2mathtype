@@ -18,10 +18,11 @@ import json
 import posixpath
 import re
 import struct
+import zlib
 
 from lxml import etree
 
-from .io_utils import W_NS, read_docx_items
+from .io_utils import W_NS, is_in_table, is_likely_currency, read_docx_items
 
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 O_NS = "urn:schemas-microsoft-com:office:office"
@@ -69,7 +70,10 @@ def count_latex_markers(xml: str) -> int:
         n += len(dd)
         text_no_dd = _DISPLAY_DOLLAR_RE.sub("", text)
         n += len(_DISPLAY_BRACKET_RE.findall(text_no_dd))
-        n += len(_INLINE_DOLLAR_RE.findall(text_no_dd))
+        for m in _INLINE_DOLLAR_RE.finditer(text_no_dd):
+            inner = m.group(0)[1:-1]
+            if not is_likely_currency(inner):
+                n += 1
     return n
 
 
@@ -96,18 +100,21 @@ def number_values(xml: str) -> list[int]:
 
 
 def text_equation_numbers(xml: str) -> list[str]:
-    """Numbers written as plain text at the end of equation paragraphs.
+    """Numbers written as plain text at the end of display-equation paragraphs.
 
-    Supports both continuous (``1``) and chapter-based (``2-1``) labels.
+    Supports both continuous (``1``) and chapter-based (``2-1``) labels, and
+    ignores table cells or inline-equation prose paragraphs ending in ``(1)``.
     """
     root = etree.fromstring(xml.encode("utf-8"))
     nums = []
     for p in root.iter("{%s}p" % W_NS):
+        if is_in_table(p):
+            continue
         if not p.findall(".//{%s}object" % W_NS):
             continue
         text = "".join(t.text or "" for t in p.iter("{%s}t" % W_NS)).strip()
         m = re.search(r"\((\d+(?:-\d+)?)\)\s*$", text)
-        if m:
+        if m and not text[:m.start()].strip():
             nums.append(m.group(1))
     return nums
 
@@ -246,6 +253,92 @@ def inspect_emf_red_text(data: bytes) -> list[str]:
     return fragments
 
 
+_RED_TEX_RE = re.compile(r"\\|<red")
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def inspect_png_red(data: bytes) -> bool | None:
+    """Detect red pixels in standard 8-bit RGB/RGBA PNG previews.
+
+    Returns True/False when the image was decoded, or None when the PNG format
+    is outside the supported subset (palette/16-bit/interlaced).
+    """
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_parts: list[bytes] = []
+    while pos + 12 <= len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk_end = pos + 8 + length
+        if chunk_end + 4 > len(data):
+            return None
+        chunk = data[pos + 8:chunk_end]
+        if ctype == b"IHDR" and len(chunk) >= 13:
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack_from(">IIBBBBB", chunk, 0)
+            if bit_depth != 8 or color_type not in (2, 6) or comp != 0 or filt != 0 or interlace != 0:
+                return None
+            if width <= 0 or height <= 0 or width * height > 2_000_000:
+                return None
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk)
+        elif ctype == b"IEND":
+            break
+        pos = chunk_end + 4
+    if not width or not idat_parts:
+        return None
+    try:
+        raw = zlib.decompress(b"".join(idat_parts))
+    except zlib.error:
+        return None
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    if len(raw) < height * (stride + 1):
+        return None
+
+    prev_row = bytearray(stride)
+    idx = 0
+    for _ in range(height):
+        ftype = raw[idx]
+        idx += 1
+        cur = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev_row[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                up_left = prev_row[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + _paeth(left, up, up_left)) & 0xFF
+        elif ftype != 0:
+            return None
+
+        for px in range(0, stride, bpp):
+            if bpp == 4 and cur[px + 3] == 0:
+                continue
+            if _is_red_rgb(cur[px], cur[px + 1], cur[px + 2]):
+                return True
+        prev_row = cur
+    return False
+
+
 def _resolve_word_target(target: str) -> str:
     target = target.lstrip("/")
     if target.startswith("word/"):
@@ -254,10 +347,10 @@ def _resolve_word_target(target: str) -> str:
 
 
 def red_error_objects_report(items: dict[str, bytes]) -> dict:
-    """Scan MathType OLE preview images (WMF/EMF) for red error text."""
+    """Scan MathType OLE preview images (WMF/EMF/PNG) for red error text."""
     doc_bytes = items.get("word/document.xml")
     if not doc_bytes:
-        return {"count": 0, "details": []}
+        return {"count": 0, "details": [], "colored_count": 0, "colored_details": [], "unchecked_previews": 0}
     rels_bytes = items.get("word/_rels/document.xml.rels")
     rid_to_target: dict[str, str] = {}
     if rels_bytes:
@@ -269,7 +362,9 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
                 rid_to_target[rid] = _resolve_word_target(target)
 
     doc_root = etree.fromstring(doc_bytes)
-    details: list[dict] = []
+    error_details: list[dict] = []
+    colored_details: list[dict] = []
+    unchecked_previews = 0
     for obj in doc_root.iter(f"{{{W_NS}}}object"):
         ole = obj.find(f".//{{{O_NS}}}OLEObject")
         if ole is None:
@@ -279,24 +374,45 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
             continue
         img = obj.find(f".//{{{V_NS}}}imagedata")
         if img is None:
+            unchecked_previews += 1
             continue
         rid = img.get(f"{{{R_NS}}}id")
         if not rid:
+            unchecked_previews += 1
             continue
         media_path = rid_to_target.get(rid)
         if not media_path or media_path not in items:
+            unchecked_previews += 1
             continue
         lower = media_path.lower()
         data = items[media_path]
         if lower.endswith(".wmf"):
             frags = inspect_wmf_red_text(data)
+            if frags:
+                joined = "".join(frags)[:120]
+                if _RED_TEX_RE.search(joined):
+                    error_details.append({"media": media_path, "text": joined})
+                else:
+                    colored_details.append({"media": media_path, "text": joined})
         elif lower.endswith(".emf"):
             frags = inspect_emf_red_text(data)
+            if frags:
+                error_details.append({"media": media_path, "text": "".join(frags)[:120]})
+        elif lower.endswith(".png"):
+            result = inspect_png_red(data)
+            if result is None:
+                unchecked_previews += 1
+            elif result:
+                error_details.append({"media": media_path, "text": "<red-png>"})
         else:
-            frags = []
-        if frags:
-            details.append({"media": media_path, "text": "".join(frags)[:120]})
-    return {"count": len(details), "details": details[:20]}
+            unchecked_previews += 1
+    return {
+        "count": len(error_details),
+        "details": error_details[:20],
+        "colored_count": len(colored_details),
+        "colored_details": colored_details[:20],
+        "unchecked_previews": unchecked_previews,
+    }
 
 
 def count_omath_outside_fallback(xml: str) -> tuple[int, int]:
@@ -347,6 +463,14 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
             f"{red_errors['count']} MathType object(s) contain red error text "
             f"(unrecognized LaTeX): {samples}"
         )
+    if red_errors["colored_count"] > 0:
+        samples = ", ".join(
+            (d["text"] or d["media"]) for d in red_errors["colored_details"][:3]
+        )
+        warnings.append(
+            f"{red_errors['colored_count']} MathType object(s) contain red-colored "
+            f"text without backslash (possibly intentional \\color{{red}}; check visually): {samples}"
+        )
     if numbers and numbers != list(range(1, len(numbers) + 1)):
         errors.append(f"equation numbers not sequential: {numbers}")
     errors.extend(check_text_numbers(text_numbers))
@@ -370,6 +494,8 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
         "latex_residue": residue,
         "red_error_objects": red_errors["count"],
         "red_error_details": red_errors["details"],
+        "red_colored_objects": red_errors["colored_count"],
+        "unchecked_previews": red_errors["unchecked_previews"],
         "number_fields": fields,
         "numbers": numbers,
         "text_numbers": text_numbers,

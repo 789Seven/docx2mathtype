@@ -97,5 +97,44 @@ class TestFallbackOmml(unittest.TestCase):
         self.assertEqual(sty.get(f"{{{M}}}val"), "p")
 
 
+    def test_currency_prose_untouched(self):
+        body = '<w:p><w:r><w:t>价格 $100 到 $200</w:t></w:r></w:p>'
+        path = _write_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                rep = fallback(path)
+            self.assertEqual(rep["fallback_inline"], 0)
+            self.assertEqual(rep["paragraphs_rebuilt"], 0)
+            xml = zipfile.ZipFile(path).read("word/document.xml").decode("utf-8")
+            self.assertNotIn("<m:oMath", xml)
+        finally:
+            os.remove(path)
+
+    def test_proof_err_does_not_split_formula(self):
+        body = ('<w:p><w:r><w:t>$x</w:t></w:r>'
+                '<w:proofErr w:type="spellStart"/>'
+                '<w:r><w:t>+1$</w:t></w:r></w:p>')
+        path = _write_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                rep = fallback(path)
+            self.assertEqual(rep["fallback_inline"], 1)
+        finally:
+            os.remove(path)
+
+    def test_formatting_does_not_bleed_to_plain_text(self):
+        body = ('<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>标题</w:t></w:r>'
+                '<w:r><w:t>普通文字 $x$ 结束</w:t></w:r></w:p>')
+        path = _write_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                rep = fallback(path)
+            self.assertEqual(rep["fallback_inline"], 1)
+            xml = zipfile.ZipFile(path).read("word/document.xml").decode("utf-8")
+            self.assertEqual(xml.count("<w:b/>"), 1)
+        finally:
+            os.remove(path)
+
+
 if __name__ == "__main__":
     unittest.main()

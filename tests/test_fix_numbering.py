@@ -113,6 +113,28 @@ class TestFixNumbering(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_multisection_tab_stops_and_split_run_number(self):
+        body = (
+            _p(_obj() + '<w:r><w:t>(</w:t></w:r><w:r><w:t>1</w:t></w:r><w:r><w:t>)</w:t></w:r>')
+            + '<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906"/><w:pgMar w:left="1440" w:right="1440"/></w:sectPr></w:pPr></w:p>'
+            + _p(_obj() + '<w:r><w:t>(2)</w:t></w:r>')
+            + '<w:sectPr><w:pgSz w:w="12240"/><w:pgMar w:left="1440" w:right="1440"/>'
+              '<w:cols w:num="2" w:space="720"/></w:sectPr>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = ensure_number_tabs(path)
+            self.assertEqual(rep["tabs_added"], 2)
+            out = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            tab_groups = out.findall(f".//{{{W}}}tabs")
+            self.assertEqual(len(tab_groups), 2)
+            pos0 = [t.get(f"{{{W}}}pos") for t in tab_groups[0].findall(f"{{{W}}}tab")]
+            pos1 = [t.get(f"{{{W}}}pos") for t in tab_groups[1].findall(f"{{{W}}}tab")]
+            self.assertEqual(pos0, ["4513", "9026"])
+            self.assertEqual(pos1, ["2160", "4320"])
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

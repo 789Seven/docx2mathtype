@@ -27,7 +27,8 @@ import re
 from lxml import etree
 from latex2mathml.converter import convert as latex2mathml
 
-from .io_utils import M_NS, W_NS, XML_SPACE, is_in_table, read_docx_items, write_docx_atomic
+from .io_utils import (M_NS, W_NS, XML_SPACE, is_in_table,
+                       is_likely_currency, read_docx_items, write_docx_atomic)
 
 W = W_NS
 M = M_NS
@@ -335,15 +336,46 @@ class _Builder:
                 parts.append("\t")
         return "".join(parts)
 
+    def _run_spans(self, runs):
+        spans = []
+        pos = 0
+        for r in runs:
+            rt = self._run_text(r)
+            spans.append((r, pos, pos + len(rt)))
+            pos += len(rt)
+        return spans
+
+    def _text_nodes(self, runs, spans, start: int, end: int):
+        """Rebuild a text span run by run so each fragment keeps its own rPr."""
+        nodes = []
+        for r, r_start, r_end in spans:
+            a = max(start, r_start)
+            b = min(end, r_end)
+            if a < b:
+                text = self._run_text(r)[a - r_start:b - r_start]
+                if text:
+                    nodes.append(self.text_run(text, r.find(f"{{{W}}}rPr")))
+        return nodes
+
     def build_paragraph(self, para) -> bool:
         if not self.include_tables and is_in_table(para):
             return False
 
         # Partition children into contiguous groups of pure text runs so
         # existing <w:object>, fields, or <m:oMath> are never disturbed.
+        # Harmless markers such as <w:proofErr/> do not break a group.
+        ignorable = {
+            f"{{{W}}}proofErr",
+            f"{{{W}}}bookmarkStart",
+            f"{{{W}}}bookmarkEnd",
+            f"{{{W}}}commentRangeStart",
+            f"{{{W}}}commentRangeEnd",
+        }
         groups: list[list[etree._Element]] = []
         current: list[etree._Element] = []
         for child in list(para):
+            if child.tag in ignorable:
+                continue
             if _is_pure_text_run(child):
                 current.append(child)
             else:
@@ -363,22 +395,28 @@ class _Builder:
                 continue
 
             anchor = runs[0]
-            base_rpr = anchor.find(f"{{{W}}}rPr")
+            spans = self._run_spans(runs)
             new_nodes: list[etree._Element] = []
+            converted = False
             pos = 0
             for m in matches:
-                before = full[pos:m.start()]
-                if before:
-                    new_nodes.append(self.text_run(before, base_rpr))
+                new_nodes.extend(self._text_nodes(runs, spans, pos, m.start()))
                 display = m.group(1) is not None or m.group(2) is not None
                 tex = (m.group(1) or m.group(2) or m.group(3)).strip()
+                if not display and is_likely_currency(tex):
+                    new_nodes.extend(
+                        self._text_nodes(runs, spans, m.start(), m.end()))
+                    pos = m.end()
+                    continue
                 try:
                     omml = latex_to_omml(tex, self.xsl)
                     eq = etree.fromstring(omml)
                 except Exception:
-                    new_nodes.append(self.text_run(m.group(0), base_rpr))
+                    new_nodes.extend(
+                        self._text_nodes(runs, spans, m.start(), m.end()))
                     pos = m.end()
                     continue
+                converted = True
                 if display:
                     wrapper = etree.Element(f"{{{M}}}oMathPara")
                     wrapper.append(eq)
@@ -388,9 +426,9 @@ class _Builder:
                     new_nodes.append(eq)
                     self.inline += 1
                 pos = m.end()
-            tail = full[pos:]
-            if tail:
-                new_nodes.append(self.text_run(tail, base_rpr))
+            if not converted:
+                continue
+            new_nodes.extend(self._text_nodes(runs, spans, pos, len(full)))
 
             for node in new_nodes:
                 anchor.addprevious(node)

@@ -162,7 +162,9 @@ Acceptance:
 - `mathtype_objects > 0` and equals the expected formula count
 - `word_omath == 0` (or `--allow-omath` if the user accepts leftovers)
 - `latex_markers_left == 0`
-- `red_error_objects == 0` (WMF/EMF red error text detection; non-zero fails `ok`)
+- `red_error_objects == 0` (WMF/EMF/PNG red error detection; non-zero fails
+  `ok`); `red_colored_objects` are non-fatal warnings; `unchecked_previews`
+  counts objects without a preview or PNGs outside 8-bit RGB/RGBA
 - `numbers` consecutive when renumbering (field-based numbers)
 - `text_numbers` consecutive (continuous `1..N` or per-chapter `2-1, 2-2, …`)
 - `cross_references.broken == 0`; broken targets are warnings — refresh fields

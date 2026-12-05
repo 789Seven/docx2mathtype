@@ -73,6 +73,8 @@ class TestCliPipeline(unittest.TestCase):
                 ["convert", src, "-o", dst, "--chapters", "--strip-numbering"],
                 ["convert", src, "-o", dst, "--offline", "--renumber-chapter", "2"],
                 ["convert", src, "-o", dst, "--offline", "--strip-numbering"],
+                ["convert", src, "-o", dst, "--offline", "--resume"],
+                ["convert", src, "-o", dst, "--resume"],
             ):
                 with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as ctx:
