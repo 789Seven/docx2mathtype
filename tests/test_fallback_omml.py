@@ -135,6 +135,26 @@ class TestFallbackOmml(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_bookmark_wrapping_equation_is_preserved(self):
+        body = (
+            '<w:p><w:r><w:t>前缀 </w:t></w:r>'
+            '<w:bookmarkStart w:id="0" w:name="b1"/>'
+            '<w:r><w:t>$x+1$</w:t></w:r>'
+            '<w:bookmarkEnd w:id="0"/></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                rep = fallback(path)
+            self.assertEqual(rep["fallback_inline"], 1)
+            root = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            para = root.find(f".//{{{W}}}p")
+            tags = [etree.QName(c).localname for c in para]
+            self.assertLess(tags.index("bookmarkStart"), tags.index("oMath"))
+            self.assertLess(tags.index("oMath"), tags.index("bookmarkEnd"))
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

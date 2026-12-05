@@ -246,9 +246,9 @@ def mathml_to_latex(el) -> str:
         return r"\begin{matrix}%s\end{matrix}" % r" \\ ".join(rows)
 
     if tag in ("mtr", "mtd"):
-        return "".join(mathml_to_latex(c) for c in kids)
+        return _join_latex([mathml_to_latex(c) for c in kids])
 
-    return "".join(mathml_to_latex(c) for c in kids) or (el.text or "")
+    return _join_latex([mathml_to_latex(c) for c in kids]) or (el.text or "")
 
 
 def omml_to_latex(element, transform) -> str:

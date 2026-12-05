@@ -362,15 +362,9 @@ class _Builder:
             return False
 
         # Partition children into contiguous groups of pure text runs so
-        # existing <w:object>, fields, or <m:oMath> are never disturbed.
-        # Harmless markers such as <w:proofErr/> do not break a group.
-        ignorable = {
-            f"{{{W}}}proofErr",
-            f"{{{W}}}bookmarkStart",
-            f"{{{W}}}bookmarkEnd",
-            f"{{{W}}}commentRangeStart",
-            f"{{{W}}}commentRangeEnd",
-        }
+        # existing <w:object>, fields, bookmarks, or <m:oMath> are never disturbed.
+        # Harmless proofing markers (<w:proofErr/>) do not break a group.
+        ignorable = {f"{{{W}}}proofErr"}
         groups: list[list[etree._Element]] = []
         current: list[etree._Element] = []
         for child in list(para):

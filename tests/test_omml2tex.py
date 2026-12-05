@@ -153,5 +153,10 @@ class TestMathmlToLatex(unittest.TestCase):
                     os.remove(p)
 
 
+    def test_matrix_cell_control_word_not_swallowed(self):
+        el = mml("<mtable><mtr><mtd><mo>\u2202</mo><mi>x</mi></mtd></mtr></mtable>")
+        self.assertEqual(mathml_to_latex(el), r"\begin{matrix}\partial x\end{matrix}")
+
+
 if __name__ == "__main__":
     unittest.main()
