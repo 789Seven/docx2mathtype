@@ -21,12 +21,17 @@ Operate on an existing .docx. Do not rebuild the document from Markdown.
 ## Quick unified CLI
 
 ```bash
+docx2mt doctor --json
+docx2mt convert in.docx --dry-run --json
 docx2mt convert in.docx -o out.docx [--chapters] [--offline] [--pdf out.pdf]
 ```
 
+Run `docx2mt doctor --json` first to verify Word/offline readiness, and
+`--dry-run` for a read-only formula & risk inventory before modifying anything.
 `--chapters`, `--renumber-chapter`, and `--strip-numbering` are mutually
-exclusive; `--offline` does not support `--renumber-chapter` or
-`--strip-numbering`. Individual steps are below for fine-grained control.
+exclusive; `--offline` does not support `--renumber-chapter`,
+`--strip-numbering`, or `--resume`. Individual steps are below for
+fine-grained control.
 
 ## Steps
 

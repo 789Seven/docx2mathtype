@@ -13,6 +13,8 @@
 
 `docx2mathtype` is a command-line tool that batch-converts **LaTeX text formulas and OMML equations inside an existing Word document** into genuine **MathType objects** (`Equation.DSMT4`). It is built for academic writers who must unify equation formatting before submission, and for engineering pipelines that need to handle table-cell formulas in CI or Linux environments without Word or MathType.
 
+![Before and after comparison: raw LaTeX text vs MathType objects with right-aligned chapter numbering](docs/demo-preview.png)
+
 ## When to use it
 
 - **Unify equation format before submission**: the paper still contains `$...$` text or Word built-in equations, but the journal requires MathType objects.
@@ -103,17 +105,23 @@ pip install -e .
 ### Unified CLI (recommended)
 
 ```powershell
-# Standard Word + MathType pipeline (auto-detects OMML, sanitizes, fills tables, fixes numbering, validates)
+# 0) Environment check (Python, dependencies, packaged scripts, Office XSL, running Word/MathType)
+docx2mt doctor
+
+# 1) Read-only preflight scan (counts formulas, tables, unsupported LaTeX, footnotes without writing files)
+docx2mt convert in.docx --dry-run
+
+# 2) Standard Word + MathType pipeline (auto-detects OMML, sanitizes, fills tables, fixes numbering, validates)
 docx2mt convert in.docx -o out.docx
 
-# Multi-chapter numbering (2-1), (3-1) + reference sync + PDF export
+# 3) Multi-chapter numbering (2-1), (3-1) + reference sync + PDF export
 docx2mt convert in.docx -o out.docx --chapters --pdf out.pdf
 
-# Cross-platform pure-Python offline mode (Linux / macOS / CI)
+# 4) Cross-platform pure-Python offline mode (Linux / macOS / CI)
 docx2mt convert in.docx -o out.docx --offline --chapters
 ```
 
-> Note: `--chapters`, `--renumber-chapter`, and `--strip-numbering` are mutually exclusive; `--offline` does not support `--renumber-chapter` or `--strip-numbering`.
+> Note: `--chapters`, `--renumber-chapter`, and `--strip-numbering` are mutually exclusive; `--offline` does not support `--renumber-chapter`, `--strip-numbering`, or `--resume`.
 
 Individual subcommands remain available for step-by-step control (or via `docx2mt <subcommand>`).
 
@@ -251,12 +259,13 @@ python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('o
 
 Validation report highlights:
 
-- `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` / `.png` preview images linked to MathType OLE objects for red draws (MathType emits red error text for unrecognized commands such as `\ce{}` or `\SI{}`). Any hit fails validation (`ok: false`), eliminating false positives. Verified against real MathType 7 samples: `\ce{H2O}` and `\SI{10}{\metre}` are caught, while a normal fraction is not misreported.
-- `red_colored_objects`: red text without a backslash (possibly intentional `\color{red}`); emits a **warning** only.
-- `unchecked_previews`: objects without a preview image, or PNGs outside the 8-bit RGB/RGBA subset (palette/16-bit/interlaced); offline table objects usually land here.
+- `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` / `.png` preview images linked to MathType OLE objects for red draws (WMF/EMF decode drawn text and fail `ok: false` when a backslash command such as `\ce{}` or `\SI{}` appears). Verified against real MathType 7 samples: `\ce{H2O}` and `\SI{10}{\metre}` are caught, while a normal fraction is not misreported.
+- `red_colored_objects`: WMF/EMF red text without a backslash (possibly intentional `\color{red}`); emits a **warning** only.
+- `missing_previews` / `unsupported_previews` (total `unchecked_previews`): separates objects without preview images (such as offline table OLEs) from unsupported preview formats (e.g. palette/16-bit/interlaced PNGs).
+- `notes_equations`: checks `word/footnotes.xml` and `word/endnotes.xml` for unconverted equations and emits a warning if present.
 - `cross_references`: counts `word_ref_fields`, `resolved` / `broken` (`broken_targets`), and `mathtype_refs` / `gotobutton`. Broken references emit warnings; refresh with `Ctrl+A → F9` after conversion.
 
-`sanitize_latex` also reports `cjk_skipped_in_env`, `cjk_only_formula`, `bare_env_wrapped`, and `unsupported_latex`.
+`sanitize_latex` also reports `cjk_skipped_in_env`, `cjk_only_formula`, `multiline_bare_env_merged`, `bare_env_wrapped`, and `unsupported_latex`.
 
 An OLE object in the PDF is drawn from MathType's cached metafile: a blank box means a broken cache. Check centering, right-aligned numbers, flattened fractions/limits, and equation size against body text.
 

@@ -17,6 +17,10 @@ Not for: image/scanned formulas (OCR), PPTX, or MathType-native cross-reference 
 ## Commands
 
 ```bash
+# Environment check and read-only preflight scan
+docx2mt doctor --json
+docx2mt convert in.docx --dry-run --json
+
 # Unified pipeline (recommended; add --offline without Word/MathType, --chapters for 2-1 numbering)
 docx2mt convert in.docx -o out.docx --chapters
 
@@ -34,7 +38,8 @@ python -m docx2mathtype.validate out.docx --json
 ## Key files
 
 - `src/docx2mathtype/cli.py` — unified `docx2mt` CLI orchestrator.
-- `src/docx2mathtype/io_utils.py` — atomic `.docx` writes and cross-run span helpers.
+- `src/docx2mathtype/doctor.py` — environment diagnostics (`doctor`) and read-only preflight (`--dry-run`).
+- `src/docx2mathtype/io_utils.py` — atomic `.docx` writes, currency filter, and cross-run span helpers.
 - `src/docx2mathtype/convert.ps1` — Word COM + MathType TeXToggle, in-place conversion.
 - `src/docx2mathtype/offline.py` — pure-Python LaTeX/OMML -> MathType OLE path; supports table cells without Office XSL.
 - `src/docx2mathtype/omml2tex.py` — OMML -> LaTeX text (with pure-Python fallback).

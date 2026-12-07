@@ -13,6 +13,8 @@
 
 `docx2mathtype` 是一个把 **Word 文档中的 LaTeX 纯文本公式和 OMML 公式批量转换为 MathType 对象**（`Equation.DSMT4`）的命令行工具。它适合需要在投稿前统一公式格式的学术写作者，也适合在无 Word/MathType 的 CI 或 Linux 环境中处理表格内公式的工程流程。
 
+![转换前后对比：原始 LaTeX 文本与连续编号 vs MathType 对象与按章右对齐编号](docs/demo-preview.png)
+
 ## 什么时候用它
 
 - **投稿前统一公式格式**：论文/报告里的公式仍是 `$...$` 纯文本或 Word 自带公式，期刊要求 MathType 对象。
@@ -105,17 +107,23 @@ pip install -e .
 ### 一键主命令（推荐）
 
 ```powershell
-# 标准 Word + MathType 流程（自动检测 OMML、预处理、补转表格、修编号、校验）
+# 0) 环境自检（检查 Python/依赖/脚本/Office XSL/是否有 Word 进程占用）
+docx2mt doctor
+
+# 1) 只读预检（不写文件，提前统计公式数、表格公式、不支持语法与脚注提醒）
+docx2mt convert in.docx --dry-run
+
+# 2) 标准 Word + MathType 流程（自动检测 OMML、预处理、补转表格、修编号、校验）
 docx2mt convert in.docx -o out.docx
 
-# 多章编号 (2-1)、(3-1) + 正文引用同步 + 导出 PDF 目检
+# 3) 多章编号 (2-1)、(3-1) + 正文引用同步 + 导出 PDF 目检
 docx2mt convert in.docx -o out.docx --chapters --pdf out.pdf
 
-# 无 Word / MathType 的纯 Python 离线流程（Linux / macOS / CI）
+# 4) 无 Word / MathType 的纯 Python 离线流程（Linux / macOS / CI）
 docx2mt convert in.docx -o out.docx --offline --chapters
 ```
 
-> 注：`--chapters`、`--renumber-chapter`、`--strip-numbering` 三者互斥；`--offline` 模式不支持 `--renumber-chapter` 和 `--strip-numbering`。
+> 注：`--chapters`、`--renumber-chapter`、`--strip-numbering` 三者互斥；`--offline` 模式不支持 `--renumber-chapter`、`--strip-numbering` 和 `--resume`。
 
 如需分步控制，也可按下方子命令拆解运行（或使用 `docx2mt <subcommand>`）。
 
@@ -261,12 +269,13 @@ python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('o
 
 `validate` 报告新增字段：
 
-- `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` / `.png` 缓存预览图中的红色绘制记录（MathType 不识别 `\ce{}`、`\SI{}` 等命令时会建出 OLE 对象但内含红字），一旦大于 0 直接判定 `ok: false`，消除假阳性。已用真实 MathType 7 样本验证：`\ce{H2O}`、`\SI{10}{\metre}` 被准确检出，正常分式未误报。
-- `red_colored_objects`：红色但不含反斜杠的文本（可能是用户有意使用 `\color{red}`），只给 **warning**，不判失败。
-- `unchecked_previews`：没有预览图、或 PNG 不是 8-bit RGB/RGBA（如调色板/16-bit/交错）而无法检查的对象数；离线生成的表格对象通常计入这里。
+- `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` / `.png` 缓存预览图中的红色绘制记录（WMF/EMF 会解码文本，含 `\` 的未识别命令判为红字错误并置 `ok: false`）。已用真实 MathType 7 样本验证：`\ce{H2O}`、`\SI{10}{\metre}` 被准确检出，正常分式未误报。
+- `red_colored_objects`：WMF/EMF 中红色但不含反斜杠的文本（可能是用户有意使用 `\color{red}`），只给 **warning**，不判失败。
+- `missing_previews` / `unsupported_previews`（合计 `unchecked_previews`）：区分“对象本身无预览图（如离线生成的表格 OLE）”与“非 8-bit RGB/RGBA PNG 等无法解析预览”。
+- `notes_equations`：扫描 `word/footnotes.xml` / `word/endnotes.xml` 中的残余公式并给 warning 提示。
 - `cross_references`：统计 `word_ref_fields`、`resolved` / `broken`（`broken_targets`）与 `mathtype_refs` / `gotobutton`；断链给 **warning**，转换后请按 `Ctrl+A → F9` 刷新。
 
-`sanitize_latex` 报告新增字段：`cjk_skipped_in_env`（环境内中文跳过数）、`cjk_only_formula`（纯中文显示式告警数）、`bare_env_wrapped`（裸环境包装数）、`unsupported_latex`（转换前识别的不支持宏包/命令列表）。
+`sanitize_latex` 报告新增字段：`cjk_skipped_in_env`（环境内中文跳过数）、`cjk_only_formula`（纯中文显示式告警数）、`multiline_bare_env_merged`（跨段裸环境合并数）、`bare_env_wrapped`（裸环境包装数）、`unsupported_latex`（转换前识别的不支持宏包/命令列表）。
 
 PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存损坏；正常应看到完整公式。重点看公式居中、编号右对齐、分式/上下限是否被压扁、公式字号与正文是否协调。
 
