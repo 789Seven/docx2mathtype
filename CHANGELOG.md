@@ -17,7 +17,7 @@ All notable changes to `docx2mathtype` are documented here.
 ### Fixed
 - Packaged `convert.ps1` and `export_pdf.ps1` via `[tool.setuptools.package-data]` so non-editable `pip install .` / wheel installs include both PowerShell scripts.
 - `omml2tex.py`: prevent LaTeX control words from swallowing following letters (`\times b`, `\partial x`), skip `<m:oMath>` inside `<mc:Fallback>`, fix 2-child `<mover>`/`<munder>` (`\overset`/`\underset`) and `msubsup` brace stripping.
-- `sanitize_latex.py`: paragraph-level cross-run processing, reading-order CJK extraction, skip CJK inside environments (`cases`), preserve prose full-width brackets `［1］`.
+- `sanitize_latex.py`: paragraph-level cross-run processing, reading-order CJK extraction, skip CJK inside environments (`cases`), preserve prose full-width brackets `［1］`, and restore missing `\\` line breaks when merging multi-paragraph bare environments.
 - `fallback_omml.py`: preserve existing MathType objects, `<w:tab>`, `<w:bookmarkStart>`/`<w:bookmarkEnd>`, per-run `<w:rPr>` formatting, and formulas spanning `<w:proofErr/>`.
 - `fix_numbering.py`: per-section dynamic tab stops from `<w:sectPr>`, split-run equation numbers, and inline-equation prose guard.
 - `renumber_chapters.py`: broadened chapter heading and reference formats; fixed early `break` when encountering unknown `式 (99)` before valid references.

@@ -199,5 +199,22 @@ class TestSanitizeDocx(unittest.TestCase):
             os.remove(path)
 
 
+    def test_multiline_bare_env_restores_missing_line_breaks(self):
+        body = (
+            r'<w:p><w:r><w:t>\begin{align}</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>x &amp;= 1</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>y &amp;= 2</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>\end{align}</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertEqual(rep["multiline_bare_env_merged"], 1)
+            self.assertIn(r"x &= 1 \\ y &= 2", texts[0])
+        finally:
+            os.remove(path)
+
+
 if __name__ == "__main__":
     unittest.main()

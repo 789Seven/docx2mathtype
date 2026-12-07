@@ -254,7 +254,17 @@ def _merge_multiline_bare_envs(body) -> int:
         end_pos = close_text.find(end_tok) + len(end_tok)
         close_head = close_text[:end_pos].strip()
         close_tail = close_text[end_pos:].strip()
-        combined = " ".join(part for part in (*lines, close_head) if part)
+        # Word stores each pasted line as its own paragraph; restore the
+        # LaTeX line breaks that the Enter key replaced.
+        formula_lines = lines[1:]
+        joined: list[str] = []
+        for idx, part in enumerate(formula_lines):
+            joined.append(part)
+            if idx < len(formula_lines) - 1 and not part.rstrip().endswith(r"\\"):
+                joined.append(r"\\")
+        combined = " ".join(
+            part for part in (*lines[:1], *joined, close_head) if part
+        )
 
         # Put combined LaTeX into paragraph i's first w:t, clear rest, keep tail
         t_nodes = list(p.iter(f"{{{W}}}t"))
