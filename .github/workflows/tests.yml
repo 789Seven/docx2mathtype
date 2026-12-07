@@ -6,16 +6,38 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package
-        run: pip install -e .
+      - name: Install package (non-editable wheel check)
+        run: pip install .
+      - name: Verify packaged PowerShell scripts
+        run: |
+          python -c "import os, docx2mathtype; d = os.path.dirname(docx2mathtype.__file__); assert os.path.isfile(os.path.join(d, 'convert.ps1')), 'convert.ps1 missing'; assert os.path.isfile(os.path.join(d, 'export_pdf.ps1')), 'export_pdf.ps1 missing'; print('Packaged scripts OK:', d)"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      - name: Run doctor smoke check
+        run: docx2mt doctor --json
+      - name: PowerShell AST syntax check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($f in @('src\docx2mathtype\convert.ps1', 'src\docx2mathtype\export_pdf.ps1')) {
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs)
+            if ($errs.Count -gt 0) { throw "Syntax errors in $f : $errs" }
+            Write-Output "AST OK: $f"
+          }

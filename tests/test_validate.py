@@ -189,6 +189,68 @@ class TestWmfRedErrorDetection(unittest.TestCase):
         ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0)  # palette
         data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
         self.assertIsNone(inspect_png_red(data))
+        path = _write_media_docx("image1.png", data)
+        try:
+            rep = validate(path)
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["missing_previews"], 0)
+            self.assertEqual(rep["unsupported_previews"], 1)
+            self.assertEqual(rep["unchecked_previews"], 1)
+        finally:
+            os.remove(path)
+
+    def test_emf_red_text_decoding_separates_error_and_colored(self):
+        def build_emf(rgb: tuple[int, int, int], text: str) -> bytes:
+            # Minimal valid EMF header (88 bytes) with " EMF" signature at offset 40
+            hdr = bytearray(88)
+            struct.pack_into("<II", hdr, 0, 1, 88)
+            hdr[40:44] = b" EMF"
+            # EMR_SETTEXTCOLOR (type=24, size=12)
+            set_col = struct.pack("<IIBBBB", 24, 12, rgb[0], rgb[1], rgb[2], 0)
+            # EMR_EXTTEXTOUTW (type=84): 52-byte prefix + padded UTF-16LE string at offString=52
+            raw_u16 = text.encode("utf-16-le")
+            pad = (-len(raw_u16)) % 4
+            rec_size = 52 + len(raw_u16) + pad
+            eto = bytearray(rec_size)
+            struct.pack_into("<II", eto, 0, 84, rec_size)
+            struct.pack_into("<II", eto, 44, len(text), 52)
+            eto[52:52 + len(raw_u16)] = raw_u16
+            eof = struct.pack("<II", 14, 20) + b"\x00" * 12
+            return bytes(hdr) + set_col + bytes(eto) + eof
+
+        err_path = _write_media_docx("image1.emf", build_emf((255, 0, 0), r"\ce"))
+        col_path = _write_media_docx("image1.emf", build_emf((255, 0, 0), "x+1"))
+        try:
+            rep_err = validate(err_path)
+            self.assertFalse(rep_err["ok"])
+            self.assertEqual(rep_err["red_error_objects"], 1)
+            self.assertEqual(rep_err["red_error_details"][0]["text"], r"\ce")
+
+            rep_col = validate(col_path)
+            self.assertTrue(rep_col["ok"], rep_col)
+            self.assertEqual(rep_col["red_error_objects"], 0)
+            self.assertEqual(rep_col["red_colored_objects"], 1)
+        finally:
+            for p in (err_path, col_path):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_footnotes_unconverted_equations_emit_warning(self):
+        path = _write_wmf_docx(_build_wmf((0, 0, 0), "x"))
+        try:
+            with zipfile.ZipFile(path, "a") as z:
+                z.writestr(
+                    "word/footnotes.xml",
+                    f'<?xml version="1.0" encoding="UTF-8"?>'
+                    f'<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">'
+                    f'<w:p><w:r><w:t>附注 $a+b$</w:t></w:r></w:p></w:footnote></w:footnotes>',
+                )
+            rep = validate(path)
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(rep["notes_equations"]["footnotes_latex"], 1)
+            self.assertTrue(any("footnotes/endnotes" in w for w in rep["warnings"]))
+        finally:
+            os.remove(path)
 
     def test_text_equation_numbers_ignores_inline_prose(self):
         xml = (

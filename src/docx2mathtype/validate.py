@@ -232,7 +232,7 @@ def inspect_wmf_red_text(data: bytes) -> list[str]:
 
 
 def inspect_emf_red_text(data: bytes) -> list[str]:
-    """Detect red EMR_SETTEXTCOLOR text draws in an EMF metafile."""
+    """Detect and decode red EMR_SETTEXTCOLOR text draws in an EMF metafile."""
     if len(data) < 44 or data[40:44] != b" EMF":
         return []
     pos = 0
@@ -248,7 +248,19 @@ def inspect_emf_red_text(data: bytes) -> list[str]:
             r, g, b, _ = struct.unpack_from("<BBBB", data, pos + 8)
             is_red = _is_red_rgb(r, g, b)
         elif is_red and rec_type in (83, 84):  # EMR_EXTTEXTOUTA / W
-            fragments.append("<red-emf>")
+            decoded = ""
+            # EMR_EXTTEXTOUT*: header(8) + rclBounds(16) + iGraphicsMode(4) + exScale(4) + eyScale(4) = 36
+            # EMRTEXT starts at +36: ptlReference(8) + nChars(4) at +44 + offString(4) at +48
+            if pos + 52 <= pos + rec_size:
+                n_chars, off_str = struct.unpack_from("<II", data, pos + 44)
+                char_width = 2 if rec_type == 84 else 1
+                str_start = pos + off_str
+                str_end = str_start + n_chars * char_width
+                if n_chars > 0 and off_str >= 52 and str_end <= pos + rec_size:
+                    enc = "utf-16-le" if rec_type == 84 else "cp1252"
+                    decoded = data[str_start:str_end].decode(enc, errors="replace")
+                    decoded = decoded.replace("\x00", "").strip()
+            fragments.append(decoded or "<red-emf>")
         pos += rec_size
     return fragments
 
@@ -350,7 +362,15 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
     """Scan MathType OLE preview images (WMF/EMF/PNG) for red error text."""
     doc_bytes = items.get("word/document.xml")
     if not doc_bytes:
-        return {"count": 0, "details": [], "colored_count": 0, "colored_details": [], "unchecked_previews": 0}
+        return {
+            "count": 0,
+            "details": [],
+            "colored_count": 0,
+            "colored_details": [],
+            "missing_previews": 0,
+            "unsupported_previews": 0,
+            "unchecked_previews": 0,
+        }
     rels_bytes = items.get("word/_rels/document.xml.rels")
     rid_to_target: dict[str, str] = {}
     if rels_bytes:
@@ -364,7 +384,8 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
     doc_root = etree.fromstring(doc_bytes)
     error_details: list[dict] = []
     colored_details: list[dict] = []
-    unchecked_previews = 0
+    missing_previews = 0
+    unsupported_previews = 0
     for obj in doc_root.iter(f"{{{W_NS}}}object"):
         ole = obj.find(f".//{{{O_NS}}}OLEObject")
         if ole is None:
@@ -374,45 +395,64 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
             continue
         img = obj.find(f".//{{{V_NS}}}imagedata")
         if img is None:
-            unchecked_previews += 1
+            missing_previews += 1
             continue
         rid = img.get(f"{{{R_NS}}}id")
         if not rid:
-            unchecked_previews += 1
+            missing_previews += 1
             continue
         media_path = rid_to_target.get(rid)
         if not media_path or media_path not in items:
-            unchecked_previews += 1
+            missing_previews += 1
             continue
         lower = media_path.lower()
         data = items[media_path]
-        if lower.endswith(".wmf"):
-            frags = inspect_wmf_red_text(data)
+        if lower.endswith(".wmf") or lower.endswith(".emf"):
+            frags = inspect_wmf_red_text(data) if lower.endswith(".wmf") else inspect_emf_red_text(data)
             if frags:
                 joined = "".join(frags)[:120]
                 if _RED_TEX_RE.search(joined):
                     error_details.append({"media": media_path, "text": joined})
                 else:
                     colored_details.append({"media": media_path, "text": joined})
-        elif lower.endswith(".emf"):
-            frags = inspect_emf_red_text(data)
-            if frags:
-                error_details.append({"media": media_path, "text": "".join(frags)[:120]})
         elif lower.endswith(".png"):
             result = inspect_png_red(data)
             if result is None:
-                unchecked_previews += 1
+                unsupported_previews += 1
             elif result:
                 error_details.append({"media": media_path, "text": "<red-png>"})
         else:
-            unchecked_previews += 1
+            unsupported_previews += 1
     return {
         "count": len(error_details),
         "details": error_details[:20],
         "colored_count": len(colored_details),
         "colored_details": colored_details[:20],
-        "unchecked_previews": unchecked_previews,
+        "missing_previews": missing_previews,
+        "unsupported_previews": unsupported_previews,
+        "unchecked_previews": missing_previews + unsupported_previews,
     }
+
+
+def notes_equations_report(items: dict[str, bytes]) -> dict:
+    """Count remaining OMML / LaTeX formulas in footnotes.xml and endnotes.xml."""
+    counts = {
+        "footnotes_omath": 0,
+        "footnotes_latex": 0,
+        "endnotes_omath": 0,
+        "endnotes_latex": 0,
+    }
+    for prefix, part in (("footnotes", "word/footnotes.xml"), ("endnotes", "word/endnotes.xml")):
+        raw = items.get(part)
+        if not raw:
+            continue
+        xml = raw.decode("utf-8", errors="replace")
+        omath, _ = count_omath_outside_fallback(xml)
+        latex = count_latex_markers(xml)
+        counts[f"{prefix}_omath"] = omath
+        counts[f"{prefix}_latex"] = latex
+    counts["total"] = sum(counts.values())
+    return counts
 
 
 def count_omath_outside_fallback(xml: str) -> tuple[int, int]:
@@ -437,6 +477,7 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
     text_numbers = text_equation_numbers(xml)
     cross_refs = cross_reference_report(xml)
     red_errors = red_error_objects_report(items)
+    notes_eqs = notes_equations_report(items)
 
     errors = []
     warnings = []
@@ -483,6 +524,11 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
             f"{cross_refs['mathtype_refs']} MathType reference field(s) / "
             f"{cross_refs['gotobutton']} GOTOBUTTON field(s) present; "
             "update fields (Ctrl+A, F9) and inspect references after conversion")
+    if notes_eqs["total"] > 0:
+        warnings.append(
+            f"{notes_eqs['total']} unconverted equation(s) found in footnotes/endnotes "
+            "(only word/document.xml is converted automatically)"
+        )
 
     return {
         "ok": not errors,
@@ -495,11 +541,14 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
         "red_error_objects": red_errors["count"],
         "red_error_details": red_errors["details"],
         "red_colored_objects": red_errors["colored_count"],
+        "missing_previews": red_errors["missing_previews"],
+        "unsupported_previews": red_errors["unsupported_previews"],
         "unchecked_previews": red_errors["unchecked_previews"],
         "number_fields": fields,
         "numbers": numbers,
         "text_numbers": text_numbers,
         "cross_references": cross_refs,
+        "notes_equations": notes_eqs,
         "errors": errors,
         "warnings": warnings,
     }

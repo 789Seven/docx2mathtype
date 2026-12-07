@@ -175,6 +175,29 @@ class TestSanitizeDocx(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_multiline_bare_env_across_paragraphs_merged_and_wrapped(self):
+        body = (
+            r'<w:p><w:r><w:t>\begin{align}</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>x &amp;= 1 \\</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>y &amp;= 2</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>\end{align} (1)</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>正文继续</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertEqual(rep["multiline_bare_env_merged"], 1)
+            self.assertEqual(rep["bare_env_wrapped"], 1)
+            self.assertEqual(len(texts), 2)
+            self.assertIn(r"$$\begin{matrix} x &= 1 \\ y &= 2 \end{matrix}$$", texts[0])
+            self.assertIn("(1)", texts[0])
+            xml = zipfile.ZipFile(path).read("word/document.xml").decode("utf-8")
+            self.assertIn("<w:tab", xml)
+            self.assertEqual(texts[1], "正文继续")
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

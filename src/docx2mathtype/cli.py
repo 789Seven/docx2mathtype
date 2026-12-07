@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from . import (
+    doctor,
     fallback_omml,
     fix_numbering,
     offline,
@@ -242,7 +243,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("convert", help="Run full LaTeX/OMML -> MathType pipeline")
     c.add_argument("input", help="Input .docx file")
-    c.add_argument("-o", "--output", required=True, help="Output .docx file")
+    c.add_argument("-o", "--output", default=None, help="Output .docx file (required unless --dry-run)")
+    c.add_argument("--dry-run", action="store_true", help="Read-only preflight scan without converting")
     c.add_argument("--offline", action="store_true", help="Force pure-Python offline path")
     num_group = c.add_mutually_exclusive_group()
     num_group.add_argument("--chapters", action="store_true", help="Auto-renumber equations by chapter (2-1)")
@@ -255,6 +257,10 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--pdf", default=None, help="Export PDF for visual inspection")
     c.add_argument("--no-validate", action="store_true", help="Skip final validation")
     c.add_argument("--json", action="store_true", help="Compact JSON output")
+
+    d = sub.add_parser("doctor", help="Check local environment readiness (Word/MathType/Python)")
+    d.add_argument("docx", nargs="?", help="Optional .docx file for read-only preflight scan")
+    d.add_argument("--json", action="store_true", help="Compact JSON output")
 
     for name, help_text in (
         ("omml", "Convert OMML equations to LaTeX text"),
@@ -276,7 +282,18 @@ def main(argv: list[str] | None = None) -> None:
     ap = _build_parser()
     args = ap.parse_args(argv)
 
+    if args.command == "doctor":
+        rep = doctor.inspect_docx(args.docx) if args.docx else doctor.run_doctor()
+        print(json.dumps(rep, ensure_ascii=False, indent=None if args.json else 1))
+        raise SystemExit(0 if rep["ok"] else 2)
+
     if args.command == "convert":
+        if args.dry_run:
+            rep = doctor.inspect_docx(args.input)
+            print(json.dumps(rep, ensure_ascii=False, indent=None if args.json else 1))
+            raise SystemExit(0)
+        if not args.output:
+            ap.error("the following arguments are required: -o/--output (unless --dry-run is set)")
         try:
             rep = run_pipeline(
                 args.input,

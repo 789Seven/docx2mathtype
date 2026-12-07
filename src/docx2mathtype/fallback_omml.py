@@ -396,12 +396,13 @@ class _Builder:
             for m in matches:
                 new_nodes.extend(self._text_nodes(runs, spans, pos, m.start()))
                 display = m.group(1) is not None or m.group(2) is not None
-                tex = (m.group(1) or m.group(2) or m.group(3)).strip()
-                if not display and is_likely_currency(tex):
+                raw_tex = m.group(1) or m.group(2) or m.group(3) or ""
+                if not display and is_likely_currency(raw_tex):
                     new_nodes.extend(
                         self._text_nodes(runs, spans, m.start(), m.end()))
                     pos = m.end()
                     continue
+                tex = raw_tex.strip()
                 try:
                     omml = latex_to_omml(tex, self.xsl)
                     eq = etree.fromstring(omml)

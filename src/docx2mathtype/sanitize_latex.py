@@ -34,18 +34,20 @@ import re
 
 from lxml import etree
 
-from .io_utils import (W_NS, is_likely_currency, para_w_text,
+from .io_utils import (M_NS, W_NS, XML_SPACE, is_likely_currency, para_w_text,
                        read_docx_items, replace_para_span, write_docx_atomic)
 
 W = W_NS
+M = M_NS
 
 MULTILINE_ENV_RE = re.compile(
     r"\\(begin|end)\{(?:aligned\*?|split|gather\*?|align\*?|multline\*?|eqnarray\*?)\}"
 )
 EQUATION_WRAPPER_RE = re.compile(r"\\(?:begin|end)\{(?:equation\*?|displaymath)\}")
+_BARE_ENV_NAMES = r"aligned\*?|align\*?|gather\*?|split|multline\*?|eqnarray\*?|equation\*?|displaymath"
 BARE_ENV_RE = re.compile(
-    r"\\begin\{(aligned\*?|align\*?|gather\*?|split|multline\*?|eqnarray\*?|equation\*?|displaymath)\}"
-    r".*?\\end\{\1\}", re.S)
+    rf"\\begin\{{({_BARE_ENV_NAMES})\}}.*?\\end\{{\1\}}", re.S)
+BARE_OPEN_RE = re.compile(rf"^\\begin\{{({_BARE_ENV_NAMES})\}}")
 STRIP_CMD_RE = re.compile(r"\\label\{[^}]*\}|\\(?:nonumber|notag)(?![A-Za-z])")
 
 UNSUPPORTED_PATTERNS = (
@@ -194,6 +196,90 @@ def _normalize_delimiters_in_para(p) -> dict[str, int]:
     return counts
 
 
+def _has_eq_object(p) -> bool:
+    return bool(p.findall(f".//{{{W}}}object") or p.findall(f".//{{{M}}}oMath"))
+
+
+def _merge_multiline_bare_envs(body) -> int:
+    """Merge bare display environments split across consecutive paragraphs.
+
+    When multi-line LaTeX (e.g. ``\\begin{align}`` ... ``\\end{align}``) is
+    pasted into Word with Enter between lines, each line becomes a separate
+    ``<w:p>``.  Joining them into one paragraph lets ``_wrap_bare_envs`` wrap
+    and degrade the environment cleanly while keeping any trailing ``(n)``
+    number on the closing paragraph.
+    """
+    if body is None:
+        return 0
+    merged = 0
+    children = list(body)
+    i = 0
+    while i < len(children):
+        p = children[i]
+        if p.tag != f"{{{W}}}p" or _has_eq_object(p):
+            i += 1
+            continue
+        text0 = para_w_text(p)
+        if "$" in text0 or "\\[" in text0:
+            i += 1
+            continue
+        om = BARE_OPEN_RE.match(text0.strip())
+        if not om:
+            i += 1
+            continue
+        env_name = om.group(1)
+        end_tok = f"\\end{{{env_name}}}"
+        if end_tok in text0:
+            i += 1
+            continue
+
+        # Look ahead for matching \end{env_name} across up to 30 consecutive paragraphs
+        close_idx = None
+        for j in range(i + 1, min(len(children), i + 31)):
+            pj = children[j]
+            if pj.tag != f"{{{W}}}p" or _has_eq_object(pj):
+                break
+            tj = para_w_text(pj)
+            if "$" in tj or "\\[" in tj:
+                break
+            if end_tok in tj:
+                close_idx = j
+                break
+        if close_idx is None:
+            i += 1
+            continue
+
+        lines = [para_w_text(children[k]).strip() for k in range(i, close_idx)]
+        close_text = para_w_text(children[close_idx])
+        end_pos = close_text.find(end_tok) + len(end_tok)
+        close_head = close_text[:end_pos].strip()
+        close_tail = close_text[end_pos:].strip()
+        combined = " ".join(part for part in (*lines, close_head) if part)
+
+        # Put combined LaTeX into paragraph i's first w:t, clear rest, keep tail
+        t_nodes = list(p.iter(f"{{{W}}}t"))
+        if not t_nodes:
+            i += 1
+            continue
+        t_nodes[0].text = combined
+        t_nodes[0].set(XML_SPACE, "preserve")
+        for extra_t in t_nodes[1:]:
+            extra_t.text = ""
+        if close_tail:
+            tail_r = etree.SubElement(p, f"{{{W}}}r")
+            etree.SubElement(tail_r, f"{{{W}}}tab")
+            tail_t = etree.SubElement(tail_r, f"{{{W}}}t")
+            tail_t.set(XML_SPACE, "preserve")
+            tail_t.text = close_tail
+
+        for k in range(close_idx, i, -1):
+            body.remove(children[k])
+        merged += 1
+        children = list(body)
+        i += 1
+    return merged
+
+
 def _wrap_bare_envs(p, text: str) -> int:
     """Wrap bare display environments (no ``$...$``/``\\[...\\]``) as display math."""
     existing = [(fm.start(), fm.end()) for fm in FORMULA_RE.finditer(text)]
@@ -220,6 +306,8 @@ def sanitize(docx: str) -> dict:
     unsupported: list[dict] = []
     warnings: list[str] = []
 
+    multiline_bare_env_merged = _merge_multiline_bare_envs(root.find(f"{{{W}}}body"))
+
     for p in root.iter(f"{{{W}}}p"):
         delim_counts = _normalize_delimiters_in_para(p)
         for k, v in delim_counts.items():
@@ -238,7 +326,7 @@ def sanitize(docx: str) -> dict:
         for m in reversed(matches):
             raw_formula = m.group(0)
             is_display = m.group(1) is not None or m.group(2) is not None
-            if not is_display and is_likely_currency((m.group(3) or "").strip()):
+            if not is_display and is_likely_currency(m.group(3) or ""):
                 continue
             updated = raw_formula
 
@@ -286,6 +374,12 @@ def sanitize(docx: str) -> dict:
             "that MathType renders as red error text"
         )
 
+    if multiline_bare_env_merged:
+        warnings.append(
+            f"{multiline_bare_env_merged} multi-paragraph bare LaTeX environment(s) "
+            "merged before wrapping"
+        )
+
     if bare_env_wrapped:
         warnings.append(
             f"{bare_env_wrapped} bare LaTeX environment(s) wrapped as display math "
@@ -299,11 +393,12 @@ def sanitize(docx: str) -> dict:
         "cjk_out_of_formula": cjk_moved,
         "cjk_skipped_in_env": cjk_skipped_in_env,
         "cjk_only_formula": cjk_only_formula,
+        "multiline_bare_env_merged": multiline_bare_env_merged,
         "bare_env_wrapped": bare_env_wrapped,
         "mid_normalized": mid_replaced,
         "unsupported_latex": unsupported,
         "warnings": warnings,
-        "total": sum(counts.values()) + cjk_moved + mid_replaced + bare_env_wrapped,
+        "total": sum(counts.values()) + cjk_moved + mid_replaced + bare_env_wrapped + multiline_bare_env_merged,
     }
 
 
