@@ -11,13 +11,18 @@
 >
 > Claude Code / Codex 等使用不同的 skills 目录时，替换目标路径即可；项目以已有 Word 文档为输入，不重建文档。
 
-`docx2mathtype` 是一个把 **Word 文档中的 LaTeX 纯文本公式和 OMML 公式批量转换为 MathType 对象**（`Equation.DSMT4`）的命令行工具。它适合需要在投稿前统一公式格式的学术写作者，也适合在无 Word/MathType 的 CI 或 Linux 环境中处理表格内公式的工程流程。
+`docx2mathtype` 把 **Word 文档里的公式**批量转换为真正的 **MathType 对象**（`Equation.DSMT4`）。两类常见输入都支持：
 
-![转换前后对比：原始 LaTeX 文本与连续编号 vs MathType 对象与按章右对齐编号](docs/demo-preview.png)
+- **Word 原生公式（OMML）**：Word 公式编辑器、Office 脚本或 AI 生成器写入的 `m:oMath`，这是投稿前最常需要迁移的类型；
+- **LaTeX 文本**：`$...$`、`$$...$$`、`\[...\]`，常见于 Markdown/AI 生成的 docx。
+
+它适合需要在投稿前统一公式格式的学术写作者，也适合在无 Word/MathType 的 CI 或 Linux 环境中处理表格内公式的工程流程。
+
+![转换前后对比：原始 docx（LaTeX 文本 + 三线表）vs MathType 对象 + 章节编号 (2-1)，表格样式保持不变](docs/demo-preview.png)
 
 ## 什么时候用它
 
-- **投稿前统一公式格式**：论文/报告里的公式仍是 `$...$` 纯文本或 Word 自带公式，期刊要求 MathType 对象。
+- **投稿前统一公式格式**：论文/报告里的公式仍是 Word 原生公式（OMML）或 `$...$` 纯文本，期刊要求 MathType 对象。
 - **存量 Word 文档迁移**：不重建章节、图表、页眉页脚，只原位替换公式。
 - **长文档批量处理**：几百个公式、需要分块续跑，避免 Word 无响应。
 - **无 Word/MathType 的环境**：Linux 服务器或 CI 里用离线路径处理，包括表格内公式。
@@ -29,11 +34,11 @@
 
 写论文/报告时，公式往往不是一开始就是 MathType：
 
-1. **AI 或脚本生成的 docx，公式是 LaTeX 纯文本**
-   `$E = mc^2$`、`$$\int_0^1 x\,\mathrm{d}x$$` 在 Word 里只是一串字符，导师、期刊或投稿系统却要求“MathType 公式对象”。
+1. **AI/Word 生成的公式不是 MathType**
+   Word 公式编辑器（以及很多 AI 生成器）写入的是 OMML（`m:oMath`），LaTeX 管线写入的是 `$...$` 纯文本；两者在投稿系统里都不是 MathType 对象。
 
-2. **Word 自带公式（OMML）与 MathType 不互通**
-   用 Word 公式编辑器写的公式，投稿时要逐个“转换”成 MathType；MathType 的 Convert Equations 对复杂文档容易漏转、错位。
+2. **OMML 与 MathType 不互通**
+   Word 原生公式无法直接变成 MathType；MathType 的 Convert Equations 对复杂文档容易漏转、错位，表格里的公式更是经常失败。
 
 3. **手工转换长文档会崩**
    公式一多，Word 无响应；转换中断后只能从头再来；编号被 MathType 推到下一段、正文引用 `式 (3)` 对不上号。
@@ -78,7 +83,7 @@
 ## 功能
 
 - **输入就是 .docx**：不要求 Markdown，不重建页面、字体、图表、页眉页脚。
-- **公式来源**：LaTeX 文本（`$...$`、`$$...$$`、`\[...\]`）、Word 自带公式（OMML）、混合文档。
+- **公式来源**：Word 原生公式（OMML）、LaTeX 文本（`$...$`、`$$...$$`、`\[...\]`），可混合；OMML 会先经 `omml2tex` 转成 LaTeX 文本，再走同一转换管线。
 - **行内 + 显示公式**：行内保持基线，显示公式居中、编号右对齐。
 - **表格内公式**：Word 路径跳过，离线路径补转（课程大作业实测 12 个）。
 - **编号**：
@@ -130,7 +135,7 @@ docx2mt convert in.docx -o out.docx --offline --chapters
 ### A. 标准流程（Word + MathType）
 
 ```powershell
-# 0) 含 Word 自带公式时，先转成 LaTeX 文本（无 OMML 可跳过）
+# 0) OMML（Word 原生公式）先转成 LaTeX 文本；纯 LaTeX 文档可跳过
 python -m docx2mathtype.omml2tex in.docx stage1.docx
 
 # 0b) 预处理 MathType 不支持的 LaTeX（aligned → matrix、中文移出公式、\mid → |）
@@ -149,6 +154,8 @@ python -m docx2mathtype.fallback_omml out.docx --json
 # 3) 校验
 python -m docx2mathtype.validate out.docx --json
 ```
+
+> 如果文档来自 Word 公式编辑器或 AI 生成器，通常包含 OMML；这一步是必需的，不能跳过。
 
 ### B. 表格内公式（离线补转）
 

@@ -185,6 +185,40 @@ def no_split_rows(table):
                 p.paragraph_format.keep_with_next = True
 
 
+def three_line_table(table, header_rows: int = 1):
+    """Apply the academic three-line table borders (top/header/bottom only)."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tbl_pr = table._tbl.tblPr
+    for old in tbl_pr.findall(qn("w:tblBorders")):
+        tbl_pr.remove(old)
+    borders = OxmlElement("w:tblBorders")
+    for edge, sz in (("top", 12), ("bottom", 12), ("insideH", 6)):
+        el = OxmlElement(f"w:{edge}")
+        el.set(qn("w:val"), "single")
+        el.set(qn("w:sz"), str(sz))
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), "000000")
+        borders.append(el)
+    el = OxmlElement("w:insideV")
+    el.set(qn("w:val"), "none")
+    borders.append(el)
+    tbl_pr.append(borders)
+
+    # Header rule: slightly heavier than the row rules.
+    for cell in table.rows[header_rows - 1].cells:
+        tc_pr = cell._tc.get_or_add_tcPr()
+        tc_borders = OxmlElement("w:tcBorders")
+        bottom = OxmlElement("w:bottom")
+        bottom.set(qn("w:val"), "single")
+        bottom.set(qn("w:sz"), "8")
+        bottom.set(qn("w:space"), "0")
+        bottom.set(qn("w:color"), "000000")
+        tc_borders.append(bottom)
+        tc_pr.append(tc_borders)
+
+
 def fmt(v):
     if abs(v - round(v)) < 1e-9:
         return str(int(round(v)))
@@ -299,7 +333,6 @@ body(doc,
 
 caption(doc, "表 1  一级倒立摆系统参数", keep_with_next=True)
 table = doc.add_table(rows=7, cols=4)
-table.style = "Table Grid"
 table.alignment = WD_TABLE_ALIGNMENT.CENTER
 headers = ["符号", "含义", "数值", "单位"]
 params = [
@@ -324,6 +357,7 @@ for i, row in enumerate(params, start=1):
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         set_font(p.add_run(val), size=10.5)
 
+three_line_table(table)
 no_split_rows(table)
 
 heading(doc, "2.2  动力学方程", 2)
@@ -455,7 +489,6 @@ body(doc,
 
 caption(doc, "表 2  闭环系统性能指标", keep_with_next=True)
 table = doc.add_table(rows=5, cols=2)
-table.style = "Table Grid"
 table.alignment = WD_TABLE_ALIGNMENT.CENTER
 rows = [
     ("指标", "数值"),
@@ -472,6 +505,7 @@ for i, (k, v) in enumerate(rows):
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         set_font(p.add_run(val), size=10.5, bold=(i == 0))
 
+three_line_table(table)
 no_split_rows(table)
 
 # 6

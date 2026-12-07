@@ -1,12 +1,12 @@
 # docx2mathtype
 
-> docx2mathtype converts equations inside an existing Word `.docx` into real MathType `Equation.DSMT4` objects. It handles LaTeX text (`$...$`, `$$...$$`, `\[...\]`), Word built-in OMML equations, inline and display formulas, and table-cell formulas. It supports keeping the original numbering, single-chapter renumbering, automatic multi-chapter numbering such as `(2-1)`, and stripping numbering, then validates the result.
+> docx2mathtype converts equations inside an existing Word `.docx` into real MathType `Equation.DSMT4` objects. It handles Word built-in equations (OMML) and LaTeX text (`$...$`, `$$...$$`, `\[...\]`), inline and display formulas, and table-cell formulas. It supports keeping the original numbering, single-chapter renumbering, automatic multi-chapter numbering such as `(2-1)`, and stripping numbering, then validates the result.
 
-`docx2mathtype` 是一个把 Word 文档中的 LaTeX 纯文本公式和 OMML 公式批量转换为 MathType 对象（`Equation.DSMT4`）的命令行工具，适合投稿前统一公式格式的学术写作者，以及在无 Word/MathType 环境中处理表格内公式的 CI 流程。
+`docx2mathtype` 是一个把 Word 原生公式（OMML）或 LaTeX 文本公式批量转换为 MathType 对象（`Equation.DSMT4`）的命令行工具，适合投稿前统一公式格式的学术写作者，以及在无 Word/MathType 环境中处理表格内公式的 CI 流程。
 
 ## When to use
 
-- The document contains `$...$` / `$$...$$` LaTeX text or Word OMML equations, and the target system requires MathType objects.
+- The document contains Word built-in OMML equations or `$...$` / `$$...$$` LaTeX text, and the target system requires MathType objects.
 - The document must keep its existing layout, figures, headers, and footers; formulas are replaced in place.
 - The document is long and needs chunked snapshots and resume (`-ChunkSize`, `-Resume`).
 - The environment has no Word or MathType (Linux, CI); use the pure-Python offline path.

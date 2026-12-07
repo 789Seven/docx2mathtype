@@ -1,6 +1,6 @@
 ---
 name: docx2mathtype
-description: Convert equations inside an existing Word document into real MathType objects — either LaTeX text ($...$, $$...$$, \[...\]) or Word built-in equations (OMML) — with optional chapter-based numbering such as (3-1). Use when a .docx contains equations that must become MathType (theses, journal or technical-report submissions), when AI-generated docx equations are plain LaTeX text or Word's built-in editor output, or when an existing Word document must be migrated to MathType without rewriting it in Markdown.
+description: Convert equations inside an existing Word document into real MathType objects — Word built-in equations (OMML) or LaTeX text ($...$, $$...$$, \[...\]) — with optional chapter-based numbering such as (3-1). Use when a .docx contains equations that must become MathType (theses, journal or technical-report submissions), when AI-generated docx equations are Word's built-in OMML or plain LaTeX text, or when an existing Word document must be migrated to MathType without rewriting it in Markdown.
 ---
 
 # docx2mathtype workflow
@@ -56,8 +56,9 @@ output.
 
 ### 1. Inspect the input
 
+- Word built-in equations (`m:oMath`) → step 2 first; this is the most common
+  case for Word- or AI-generated documents.
 - LaTeX text formulas (`$...$`, `$$...$$`, `\[...\]`) → go to step 3.
-- Word built-in equations (`m:oMath`) → step 2 first.
 - Already-MathType objects → they are skipped automatically.
 
 ### 2. OMML → LaTeX text (only if the document has Word equations)

@@ -11,13 +11,18 @@
 >
 > Adjust the target path for Claude Code, Codex, or other agents. The skill takes an existing Word document as input; it never rebuilds the document from Markdown.
 
-`docx2mathtype` is a command-line tool that batch-converts **LaTeX text formulas and OMML equations inside an existing Word document** into genuine **MathType objects** (`Equation.DSMT4`). It is built for academic writers who must unify equation formatting before submission, and for engineering pipelines that need to handle table-cell formulas in CI or Linux environments without Word or MathType.
+`docx2mathtype` batch-converts **equations inside an existing Word document** into genuine **MathType objects** (`Equation.DSMT4`). It accepts two common inputs:
 
-![Before and after comparison: raw LaTeX text vs MathType objects with right-aligned chapter numbering](docs/demo-preview.png)
+- **Word built-in equations (OMML)**: `m:oMath` written by Word's equation editor, Office scripts, or AI generators — the most common format that must be migrated before submission;
+- **LaTeX text**: `$...$`, `$$...$$`, `\[...\]`, common in Markdown- or AI-generated docx.
+
+It is built for academic writers who must unify equation formatting before submission, and for engineering pipelines that need to handle table-cell formulas in CI or Linux environments without Word or MathType.
+
+![Before and after: raw docx (LaTeX text + three-line table) vs MathType objects + chapter numbers (2-1), table style unchanged](docs/demo-preview.png)
 
 ## When to use it
 
-- **Unify equation format before submission**: the paper still contains `$...$` text or Word built-in equations, but the journal requires MathType objects.
+- **Unify equation format before submission**: the paper still contains Word built-in equations (OMML) or `$...$` text, but the journal requires MathType objects.
 - **Migrate an existing Word document**: replace formulas in place without rebuilding chapters, figures, headers, or footers.
 - **Process long documents**: hundreds of equations, chunked snapshots, resume after an interruption.
 - **Work without Word/MathType**: use the offline path on a Linux server or CI, including table-cell formulas.
@@ -27,11 +32,11 @@
 
 ## Pain points
 
-1. **AI- or script-generated docx contains plain LaTeX text**
-   `$E = mc^2$` is just characters in Word, while supervisors, journals, and submission systems require real MathType objects.
+1. **AI/Word-generated equations are not MathType**
+   Word's equation editor (and many AI generators) writes OMML (`m:oMath`); LaTeX pipelines write `$...$` text. Neither is a MathType object in a submission system.
 
-2. **Word built-in equations (OMML) do not interoperate with MathType**
-   Equations written in Word's equation editor must be converted one by one; MathType's *Convert Equations* misses or misplaces formulas in complex documents.
+2. **OMML and MathType do not interoperate**
+   Word built-in equations cannot become MathType directly; MathType's *Convert Equations* misses or misplaces formulas in complex documents, and table cells often fail.
 
 3. **Manual conversion collapses on long documents**
    Word freezes after a few dozen formulas; an interrupted run starts over; MathType pushes numbers into the next paragraph and in-text references like `式 (3)` no longer match.
@@ -76,7 +81,7 @@ input .docx
 ## Features
 
 - **Input is .docx**: no Markdown, no rebuilding pages, fonts, figures, headers, or footers.
-- **Formula sources**: LaTeX text (`$...$`, `$$...$$`, `\[...\]`), OMML, or a mix.
+- **Formula sources**: Word built-in equations (OMML), LaTeX text (`$...$`, `$$...$$`, `\[...\]`), or a mix; OMML is rewritten via `omml2tex` into LaTeX text before the shared pipeline.
 - **Inline + display**: inline formulas stay on the baseline; displays are centered with right-aligned numbers.
 - **Table cells**: skipped by the Word path, filled by the offline path (12 formulas in the demo).
 - **Numbering**:
@@ -128,7 +133,7 @@ Individual subcommands remain available for step-by-step control (or via `docx2m
 ### A. Standard pipeline (Word + MathType)
 
 ```powershell
-# 0) If the document has Word equations, rewrite them as LaTeX text first
+# 0) Rewrite OMML (Word built-in equations) as LaTeX text; skip only for pure-LaTeX documents
 python -m docx2mathtype.omml2tex in.docx stage1.docx
 
 # 0b) Pre-sanitize unsupported LaTeX (aligned → matrix, CJK out, \mid → |)
@@ -147,6 +152,8 @@ python -m docx2mathtype.fallback_omml out.docx --json
 # 3) Validate
 python -m docx2mathtype.validate out.docx --json
 ```
+
+> Documents produced by Word's equation editor or AI generators usually contain OMML; this step is required, not optional.
 
 ### B. Table-cell formulas (offline fill)
 
