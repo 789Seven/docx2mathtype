@@ -4,9 +4,9 @@
 
 Batch-convert **Word built-in equations (OMML)** and **LaTeX text formulas** inside an existing `.docx` into genuine **MathType objects** (`Equation.DSMT4`) — in place, without rebuilding layout, tables, or figures.
 
-> **For AI agents:** clone this repository into your skills directory and follow [`skill/SKILL.md`](skill/SKILL.md).
+> **For AI agents:** clone this repository into your agent's skills directory and follow [`skill/SKILL.md`](skill/SKILL.md).
 > ```bash
-> git clone https://github.com/789Seven/docx2mathtype ~/.config/opencode/skills/docx2mathtype
+> git clone https://github.com/789Seven/docx2mathtype <your-agent-skills-dir>/docx2mathtype
 > ```
 
 ![Before and after: raw docx (LaTeX text + three-line table) vs MathType objects + chapter numbers (2-1), table style unchanged](docs/demo-preview.png)

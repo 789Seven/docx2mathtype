@@ -4,9 +4,9 @@
 
 将已有 Word 文档（`.docx`）中的 **Word 原生公式（OMML）** 与 **LaTeX 文本公式** 原位批量转换为真正的 **MathType 对象**（`Equation.DSMT4`），不重建文档、不破坏原有版式与图表。
 
-> **AI Agent 使用**：将本仓库克隆至 skills 目录并按 [`skill/SKILL.md`](skill/SKILL.md) 执行。
+> **AI Agent 使用**：将本仓库克隆至所用 Agent 的 skills 目录，并按 [`skill/SKILL.md`](skill/SKILL.md) 执行。
 > ```bash
-> git clone https://github.com/789Seven/docx2mathtype ~/.config/opencode/skills/docx2mathtype
+> git clone https://github.com/789Seven/docx2mathtype <your-agent-skills-dir>/docx2mathtype
 > ```
 
 ![转换前后对比：原始 docx（LaTeX 文本 + 三线表）vs MathType 对象 + 章节编号 (2-1)，表格样式保持不变](docs/demo-preview.png)
