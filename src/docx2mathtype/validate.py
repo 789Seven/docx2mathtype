@@ -337,7 +337,9 @@ _MOJIBAKE_PAIR_RE = re.compile(
 
 
 _MATH_SYMBOL_FONT_RE = re.compile(
-    r"^(?:symbol|mt extra|euclid|wingdings|webdings|marlett|fences|cmsy|cmex|cmmi)",
+    r"^(?:symbol|mt extra|euclid|wingdings|webdings|marlett|fences|cmsy|cmex|cmmi|"
+    r"simsun|nsimsun|simhei|fangsong|kaiti|dengxian|microsoft yahei|"
+    r"宋体|新宋体|黑体|仿宋|楷体|等线|微软雅黑)",
     re.I,
 )
 _WMF_CREATE_OBJ_FUNCS = {0x02fa, 0x02fc, 0x06fe, 0x00f7, 0x01f9, 0x06ff, 0x0142}
@@ -374,7 +376,10 @@ def inspect_wmf_mojibake(data: bytes) -> str | None:
             break
         if rfunc == 0x02fb and pos + 24 <= pos + rsize * 2:  # META_CREATEFONTINDIRECT
             face_raw = data[pos + 24:pos + rsize * 2].split(b"\x00", 1)[0]
-            face = face_raw.decode("cp1252", errors="replace").strip()
+            try:
+                face = face_raw.decode("gbk" if any(b >= 0x80 for b in face_raw) else "cp1252").strip()
+            except UnicodeDecodeError:
+                face = face_raw.decode("cp1252", errors="replace").strip()
             _alloc("font", face)
         elif rfunc in _WMF_CREATE_OBJ_FUNCS:
             _alloc("other", "")
@@ -401,7 +406,8 @@ def inspect_wmf_mojibake(data: bytes) -> str | None:
                         chunks.append(txt)
         pos += rsize * 2
     joined = "".join(chunks)
-    if len(_ACCENTED_LATIN_RE.findall(joined)) >= 2 and _MOJIBAKE_PAIR_RE.search(joined):
+    accented = _ACCENTED_LATIN_RE.findall(joined)
+    if len(accented) >= 2 and len(set(accented)) >= 2 and _MOJIBAKE_PAIR_RE.search(joined):
         return "".join(ch for ch in joined if ord(ch) >= 0x80)[:60]
     return None
 

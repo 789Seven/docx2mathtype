@@ -176,6 +176,42 @@ class TestFallbackOmml(unittest.TestCase):
         self.assertEqual(beg.get(f"{{{M}}}val"), "{")
         self.assertIn("其他", "".join(omml_cases.itertext()))
 
+    def test_normalize_arg_operatorname_big_delims_and_norm_body_preserved(self):
+        # \arg, \operatorname, \big\{, \big\|, and norm with subscript must not lose body or emit raw \arg
+        omml_arg = etree.fromstring(
+            latex_to_omml(r"\arg\min_{\boldsymbol{\theta}} \operatorname{diag}(x)", xsl=None)
+        )
+        txt_arg = "".join(omml_arg.itertext())
+        self.assertNotIn(r"\arg", txt_arg)
+        self.assertIn("arg", txt_arg)
+        self.assertIn("diag", txt_arg)
+        self.assertIn("\u03b8", txt_arg)
+
+        omml_big = etree.fromstring(
+            latex_to_omml(r"\big\{\mathbf{U}(t), \boldsymbol{\vartheta}(t)\big\}", xsl=None)
+        )
+        txt_big = "".join(omml_big.itertext())
+        self.assertNotIn("\\", txt_big)
+        self.assertIn("{", txt_big)
+        self.assertIn("}", txt_big)
+
+        # Even if an XSLT returns an empty <m:d><m:e/></m:d> (MML2OMML.XSL norm bug), fallback keeps body
+        class _BrokenNormXsl:
+            def __call__(self, _mml_root):
+                empty = etree.fromstring(
+                    f'<m:oMath xmlns:m="{M}"><m:sSub><m:e><m:d><m:e/></m:d></m:e>'
+                    f'<m:sub><m:r><m:t>2</m:t></m:r></m:sub></m:sSub></m:oMath>'
+                )
+                return etree.ElementTree(empty)
+
+        omml_norm = etree.fromstring(
+            latex_to_omml(r"\|z - H\theta\|_2^2", xsl=_BrokenNormXsl())
+        )
+        txt_norm = "".join(omml_norm.itertext())
+        self.assertIn("z", txt_norm)
+        self.assertIn("H", txt_norm)
+        self.assertIn("\u03b8", txt_norm)
+
 
 if __name__ == "__main__":
     unittest.main()

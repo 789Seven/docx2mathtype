@@ -2,6 +2,18 @@
 
 All notable changes to `docx2mathtype` are documented here.
 
+## [Unreleased]
+
+### Fixed
+- **OMML → LaTeX Microsoft `OMML2MML.XSL` bug workarounds (`omml2tex.py`)**:
+  - Pre-convert `<m:sty m:val="b"|"bi"/>` and `<m:scr>` runs to true Unicode Mathematical Alphanumeric codepoints before XSLT so `OMML2MML.XSL` under `libxslt` never drops or garbles bold/bold-italic variables (e.g. `w` → empty, `W` → `𝐬𝐭`).
+  - Flatten multi-`<m:e>` `<m:d>` delimiters into a single `<m:e>` with explicit separator runs before XSLT so `OMML2MML.XSL` never replaces true separators (`,`, `−`, `≤`, `>`, `‖`, `+`) with `|`.
+  - Map full Unicode Mathematical Alphanumeric Symbols (`\mathbf`, `\boldsymbol`, `\mathcal`, `\mathbb`, bold/italic Greek & variants), additional math operators (`\|`, `\top`, `\longrightarrow`, `\setminus`, `\ell`, `\{`, `\}`, `~` → `\sim`), and collapse consecutive `<mi mathvariant="normal">` letters back to `\arg`/`\min`/`\max`/`\log`/`\exp`/`\mathrm{...}`.
+- **LaTeX → OMML normalization & `MML2OMML.XSL` norm guard (`fallback_omml.py`)**: normalize `\arg`, `\operatorname`, and `\big`/`\Big` delimiters before `latex2mathml`; detect `MML2OMML.XSL`'s empty `<m:d><m:e/></m:d>` bug on subscripted norms (`\|x\|_2`, `|x|_2`) and fall back to pure-Python `mathml_to_omml`; preserve `mathvariant` bold/bold-italic in pure-Python OMML.
+- **Plain-ASCII inline MathType retry (`convert.ps1`)**: retry failed inline equations as `${tex}$` before falling back to display `\[tex\]` (fixing MathType 7 refusing bare identifiers such as `$ij$` or `$RPVS$`), and restore original delimiters if all retries fail.
+- **Word teardown race in PDF export (`convert.ps1`, `export_pdf.ps1`)**: wait for spawned/windowless `WINWORD` processes to finish exiting between conversion and `--pdf` export while still refusing to touch visible user Word windows.
+- **WMF mojibake false positives on CJK system fonts (`validate.py`)**: decode GBK font face names (`宋体`, `黑体`, etc.) in `META_CREATEFONTINDIRECT`, exclude CJK system fonts from GBK-as-Latin-1 mojibake heuristics, and require at least 2 distinct accented glyphs.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

@@ -157,6 +157,128 @@ class TestMathmlToLatex(unittest.TestCase):
         el = mml("<mtable><mtr><mtd><mo>\u2202</mo><mi>x</mi></mtd></mtr></mtable>")
         self.assertEqual(mathml_to_latex(el), r"\begin{matrix}\partial x\end{matrix}")
 
+    def test_unicode_math_alphanum_operators_and_braces(self):
+        # Bold Latin, Script (SMP + BMP), Double-Struck, Bold Greek, Greek variant, operators
+        el = mml(
+            "<mrow>"
+            "<mi>\U0001d433</mi><mo>\u2208</mo><mi>\u211d</mi>"
+            "<mo>,</mo><mi>\U0001d4ae</mi><mo>=</mo>"
+            "<mo>{</mo><mi>\u2131</mi><mo>,</mo><mi>\u2130</mi><mo>}</mo>"
+            "<mo>\u2216</mo><mo>\u2016</mo><mi>\U0001d6c9</mi><mo>\u2016</mo>"
+            "<mo>\u22a4</mo><mo>\u27f6</mo><mi>\u2113</mi>"
+            "<mi>\U0001d751</mi>"
+            "</mrow>"
+        )
+        out = mathml_to_latex(el)
+        for expected in (
+            r"\mathbf{z}", r"\in", r"\mathbb{R}", r"\mathcal{S}",
+            r"\{", r"\}", r"\mathcal{F}", r"\mathcal{E}", r"\setminus",
+            r"\|", r"\boldsymbol{\theta}", r"\top", r"\longrightarrow", r"\ell",
+            r"\boldsymbol{\vartheta}",
+        ):
+            self.assertIn(expected, out)
+
+    def test_mfenced_escapes_curly_braces_and_norm(self):
+        el = mml('<mfenced open="{" close="}"><mi>a</mi><mi>b</mi></mfenced>')
+        self.assertEqual(mathml_to_latex(el), r"\left\{a,b\right\}")
+        el2 = mml('<mfenced open="\u2016" close="\u2016"><mi>x</mi></mfenced>')
+        self.assertEqual(mathml_to_latex(el2), r"\left\|x\right\|")
+
+    def test_consecutive_normal_mi_collapsed_to_mathrm(self):
+        el = mml(
+            '<mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">g</mi>'
+            '<mi mathvariant="normal">n</mi><mi>x</mi></mrow>'
+        )
+        self.assertEqual(mathml_to_latex(el), r"\mathrm{sgn}x")
+        el_op = mml(
+            '<mrow><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi>'
+            '<mi mathvariant="normal">g</mi><mi mathvariant="normal">m</mi>'
+            '<mi mathvariant="normal">i</mi><mi mathvariant="normal">n</mi></mrow>'
+        )
+        # Adjacent normal letters form one token; separate runs map standard ops to \arg, \min
+        self.assertEqual(mathml_to_latex(el_op), r"\mathrm{argmin}")
+        el_arg = mml(
+            '<mrow><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi>'
+            '<mi mathvariant="normal">g</mi><mo>~</mo><mi>x</mi></mrow>'
+        )
+        self.assertEqual(mathml_to_latex(el_arg), r"\arg\sim x")
+
+    def test_multi_e_omml_delimiter_preserves_true_sepchr(self):
+        xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="{W}" xmlns:m="{M}">
+          <w:body><w:p>
+            <m:oMath>
+              <m:r><m:t>N</m:t></m:r>
+              <m:d>
+                <m:dPr><m:begChr m:val="("/><m:sepChr m:val=","/><m:endChr m:val=")"/></m:dPr>
+                <m:e><m:r><m:t>0</m:t></m:r></m:e>
+                <m:e><m:r><m:t>1</m:t></m:r></m:e>
+              </m:d>
+              <m:d>
+                <m:dPr><m:begChr m:val="|"/><m:sepChr m:val="\u2212"/><m:endChr m:val="|"/></m:dPr>
+                <m:e><m:r><m:t>x</m:t></m:r></m:e>
+                <m:e><m:r><m:t>y</m:t></m:r></m:e>
+              </m:d>
+              <m:d>
+                <m:dPr><m:begChr m:val="("/><m:sepChr m:val="\u2264"/><m:endChr m:val=")"/></m:dPr>
+                <m:e><m:r><m:t>a</m:t></m:r></m:e>
+                <m:e><m:r><m:t>b</m:t></m:r></m:e>
+              </m:d>
+            </m:oMath>
+          </w:p></w:body>
+        </w:document>"""
+        fd, src = tempfile.mkstemp(suffix=".docx")
+        os.close(fd)
+        fd2, dst = tempfile.mkstemp(suffix=".docx")
+        os.close(fd2)
+        try:
+            with zipfile.ZipFile(src, "w") as z:
+                z.writestr("word/document.xml", xml)
+            rep = convert_docx(src, dst)
+            self.assertEqual(rep["omml_total"], 1)
+            self.assertEqual(rep["failed"], 0)
+            out_xml = zipfile.ZipFile(dst).read("word/document.xml").decode("utf-8")
+            self.assertIn("(0,1)", out_xml)
+            self.assertIn("|x-y|", out_xml)
+            self.assertIn(r"(a\le b)", out_xml)
+        finally:
+            for p in (src, dst):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_preconvert_omml_styled_runs_preserves_bold_and_bold_italic(self):
+        xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="{W}" xmlns:m="{M}">
+          <w:body><w:p>
+            <m:oMath>
+              <m:r><m:rPr><m:sty m:val="bi"/></m:rPr><m:t>w</m:t></m:r>
+              <m:r><m:t>+</m:t></m:r>
+              <m:r><m:rPr><m:sty m:val="b"/></m:rPr><m:t>W</m:t></m:r>
+              <m:r><m:t>+</m:t></m:r>
+              <m:r><m:rPr><m:sty m:val="bi"/></m:rPr><m:t>\u03b8\u03d1</m:t></m:r>
+            </m:oMath>
+          </w:p></w:body>
+        </w:document>"""
+        fd, src = tempfile.mkstemp(suffix=".docx")
+        os.close(fd)
+        fd2, dst = tempfile.mkstemp(suffix=".docx")
+        os.close(fd2)
+        try:
+            with zipfile.ZipFile(src, "w") as z:
+                z.writestr("word/document.xml", xml)
+            rep = convert_docx(src, dst)
+            self.assertEqual(rep["omml_total"], 1)
+            self.assertEqual(rep["failed"], 0)
+            out_xml = zipfile.ZipFile(dst).read("word/document.xml").decode("utf-8")
+            self.assertIn(r"\boldsymbol{w}", out_xml)
+            self.assertIn(r"\mathbf{W}", out_xml)
+            self.assertIn(r"\boldsymbol{\theta}", out_xml)
+            self.assertIn(r"\boldsymbol{\vartheta}", out_xml)
+        finally:
+            for p in (src, dst):
+                if os.path.exists(p):
+                    os.remove(p)
+
 
 if __name__ == "__main__":
     unittest.main()

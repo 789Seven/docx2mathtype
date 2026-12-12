@@ -15,8 +15,18 @@ if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 }
 
-$running = Get-Process WINWORD -ErrorAction SilentlyContinue
-if ($running) {
+# Wait briefly if a headless Word instance from a previous step is still shutting down
+for ($wait = 0; $wait -lt 12; $wait++) {
+    $running = @(Get-Process WINWORD -ErrorAction SilentlyContinue)
+    if ($running.Count -eq 0) { break }
+    $visible = @($running | Where-Object { -not [string]::IsNullOrWhiteSpace($_.MainWindowTitle) })
+    if ($visible.Count -gt 0) {
+        throw "Microsoft Word is running (PID $($running.Id -join ',')). Close all Word windows first."
+    }
+    Start-Sleep -Milliseconds 500
+}
+$running = @(Get-Process WINWORD -ErrorAction SilentlyContinue)
+if ($running.Count -gt 0) {
     throw "Microsoft Word is running (PID $($running.Id -join ',')). Close all Word windows first."
 }
 
@@ -38,8 +48,14 @@ finally {
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
     Start-Sleep -Seconds 1
-    Get-Process WINWORD -ErrorAction SilentlyContinue |
-        Where-Object { $_.StartTime -ge $startedAt } |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($wTry = 0; $wTry -lt 10; $wTry++) {
+        $spawned = @(Get-Process WINWORD -ErrorAction SilentlyContinue |
+            Where-Object { $_.StartTime -ge $startedAt.AddSeconds(-2) })
+        if ($spawned.Count -eq 0) { break }
+        if ($wTry -ge 2) {
+            $spawned | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 500
+    }
 }
 Write-Output "pdf: $OutputPath"

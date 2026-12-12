@@ -349,22 +349,48 @@ function Convert-Paragraph([int]$pi) {
             $script:nConv += 1
         }
         else {
-            # retry once as a display equation
-            $repl2 = '\[' + $tex + '\]'
-            $rng2 = $doc.Range($p1, $p1 + $repl.Length)
-            $rng2.Text = $repl2
-            $rng2.SetRange($p1, $p1 + $repl2.Length)
-            $rng2.Select()
-            try { $null = $word.Run('MTCommand_TeXToggle') } catch {}
-            if ($doc.InlineShapes.Count -eq ($before + 1)) {
-                $script:nConv += 1
+            $convertedRetry = $false
+            if (-not $display) {
+                # Retry inline wrapped in braces (${tex}$): fixes MathType refusing pure plain-ASCII identifiers like $ij$ or $RPVS$
+                $replBrace = '${' + $tex + '}$'
+                $rngBrace = $doc.Range($p1, $p1 + $repl.Length)
+                $rngBrace.Text = $replBrace
+                $rngBrace.SetRange($p1, $p1 + $replBrace.Length)
+                $rngBrace.Select()
+                try { $null = $word.Run('MTCommand_TeXToggle') } catch {}
+                if ($doc.InlineShapes.Count -eq ($before + 1)) {
+                    $script:nConv += 1
+                    $convertedRetry = $true
+                }
+                else {
+                    $repl = $replBrace
+                }
             }
-            else {
-                $snippet = if ($tex.Length -gt 60) { $tex.Substring(0, 60) } else { $tex }
-                $errors.Add("object count mismatch; tex=$snippet")
-                $script:nFail += 1
-                $searchFrom = $p1 + 1
-                continue
+            if (-not $convertedRetry) {
+                # Retry once as a display equation
+                $repl2 = '\[' + $tex + '\]'
+                $rng2 = $doc.Range($p1, $p1 + $repl.Length)
+                $rng2.Text = $repl2
+                $rng2.SetRange($p1, $p1 + $repl2.Length)
+                $rng2.Select()
+                try { $null = $word.Run('MTCommand_TeXToggle') } catch {}
+                if ($doc.InlineShapes.Count -eq ($before + 1)) {
+                    $script:nConv += 1
+                    $convertedRetry = $true
+                }
+                else {
+                    # Restore original delimiter so failed formulas keep clean source text
+                    $origRepl = if ($display) { '$$' + $tex + '$$' } else { '$' + $tex + '$' }
+                    try {
+                        $rngRest = $doc.Range($p1, $p1 + $repl2.Length)
+                        $rngRest.Text = $origRepl
+                    } catch {}
+                    $snippet = if ($tex.Length -gt 60) { $tex.Substring(0, 60) } else { $tex }
+                    $errors.Add("object count mismatch; tex=$snippet")
+                    $script:nFail += 1
+                    $searchFrom = $p1 + 1
+                    continue
+                }
             }
         }
         # the paragraph shrank: refresh its bounds and scan again from the top
@@ -519,8 +545,14 @@ finally {
     try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null } catch {}
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
-    Start-Sleep -Seconds 2
-    Get-Process WINWORD -ErrorAction SilentlyContinue |
-        Where-Object { $_.StartTime -ge $startedAt } |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+    for ($wTry = 0; $wTry -lt 12; $wTry++) {
+        $spawned = @(Get-Process WINWORD -ErrorAction SilentlyContinue |
+            Where-Object { $_.StartTime -ge $startedAt.AddSeconds(-2) })
+        if ($spawned.Count -eq 0) { break }
+        if ($wTry -ge 2) {
+            $spawned | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 500
+    }
 }

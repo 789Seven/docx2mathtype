@@ -93,11 +93,12 @@ def _element_text(el) -> str:
     return "".join(el.itertext()).strip()
 
 
-def _omml_run(text: str, normal: bool = False) -> etree._Element:
+def _omml_run(text: str, normal: bool = False, sty: str | None = None) -> etree._Element:
     r = etree.Element(_m("r"))
-    if normal:
+    style_val = sty or ("p" if normal else None)
+    if style_val:
         rpr = etree.SubElement(r, _m("rPr"))
-        etree.SubElement(rpr, _m("sty"), {_m("val"): "p"})
+        etree.SubElement(rpr, _m("sty"), {_m("val"): style_val})
     t = etree.SubElement(r, _m("t"))
     t.set(XML_SPACE, "preserve")
     t.text = text
@@ -137,10 +138,18 @@ def _convert_mml_children(el, container: etree._Element) -> None:
                 _convert_mml_children(c, container)
             return
         stripped = txt.strip()
+        variant = (el.get("mathvariant") or "").strip().lower()
+        sty = None
+        if variant == "bold":
+            sty = "b"
+        elif variant == "bold-italic":
+            sty = "bi"
+        elif variant == "normal":
+            sty = "p"
         is_upright = (tag == "mtext") or (
             tag == "mi" and len(stripped) > 1 and stripped.isalpha()
         )
-        container.append(_omml_run(txt, normal=is_upright))
+        container.append(_omml_run(txt, normal=is_upright, sty=sty))
         return
 
     if tag == "mspace":
@@ -330,12 +339,37 @@ def mathml_to_omml(mml_el: etree._Element) -> etree._Element:
     return omath
 
 
+_L2M_ARG_RE = re.compile(r"\\arg(?![A-Za-z])")
+_L2M_OPNAME_RE = re.compile(r"\\operatorname\*?\s*\{")
+_L2M_BIG_DELIM_RE = re.compile(r"\\(?:[bB]igg?[lrm]?)(?=\s*(?:\\[{}|]|[\[\]()|]))")
+
+
+def _normalize_for_latex2mathml(latex: str) -> str:
+    """Rewrite LaTeX macros that ``latex2mathml`` does not support cleanly."""
+    out = _L2M_ARG_RE.sub(r"\\mathrm{arg}", latex)
+    out = _L2M_OPNAME_RE.sub(r"\\mathrm{", out)
+    out = _L2M_BIG_DELIM_RE.sub("", out)
+    return out
+
+
+def _has_empty_omml_delimiter(omml_root) -> bool:
+    """Detect Microsoft ``MML2OMML.XSL`` fence-pairing bug where ``\\|x\\|_2`` or
+    ``|x|_2`` drops the entire enclosed expression into ``<m:d><m:e/></m:d>``."""
+    for d in omml_root.findall(f".//{{{M}}}d"):
+        es = d.findall(f"{{{M}}}e")
+        if es and all(len(e) == 0 and not (e.text or "").strip() for e in es):
+            return True
+    return False
+
+
 def latex_to_omml(latex: str, xsl=None) -> str:
-    mml = latex2mathml(latex)
+    mml = latex2mathml(_normalize_for_latex2mathml(latex))
     mml_root = etree.fromstring(mml.encode("utf-8"))
     if xsl is not None:
         result = xsl(mml_root)
-        return etree.tostring(result.getroot(), encoding="unicode")
+        omml_root = result.getroot()
+        if not _has_empty_omml_delimiter(omml_root):
+            return etree.tostring(omml_root, encoding="unicode")
     return etree.tostring(mathml_to_omml(mml_root), encoding="unicode")
 
 

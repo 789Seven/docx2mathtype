@@ -43,7 +43,218 @@ _MO = {
     "\u22a5": r"\perp", "\u2225": r"\parallel",
     "\u2218": r"\circ", "\u2297": r"\otimes", "\u2295": r"\oplus",
     "\u2227": r"\land", "\u2228": r"\lor", "\u00ac": r"\neg",
+    "{": r"\{", "}": r"\}",
+    "\u2016": r"\|", "\u22a4": r"\top",
+    "\u27f6": r"\longrightarrow", "\u27f5": r"\longleftarrow",
+    "\u27f7": r"\longleftrightarrow", "\u27f9": r"\Longrightarrow",
+    "\u27fa": r"\Longleftrightarrow",
+    "\u2223": "|", "\u29f5": r"\setminus", "\u2216": r"\setminus",
+    "\u2113": r"\ell", "\u22ee": r"\vdots", "\u22f1": r"\ddots",
+    "~": r"\sim",
 }
+
+_SCRIPT_BMP = {
+    "\u212c": "B", "\u2130": "E", "\u2131": "F", "\u210b": "H",
+    "\u2110": "I", "\u2112": "L", "\u2133": "M", "\u211b": "R",
+}
+_SCRIPT_BMP_INV = {v: k for k, v in _SCRIPT_BMP.items()}
+_DOUBLE_STRUCK_BMP = {
+    "\u2102": "C", "\u210d": "H", "\u2115": "N", "\u2119": "P",
+    "\u211a": "Q", "\u211d": "R", "\u2124": "Z",
+}
+_DOUBLE_STRUCK_BMP_INV = {v: k for k, v in _DOUBLE_STRUCK_BMP.items()}
+_BOLD_GREEK_UPPER = (
+    "A", "B", r"\Gamma", r"\Delta", "E", "Z", "H", r"\Theta",
+    "I", "K", r"\Lambda", "M", "N", r"\Xi", "O", r"\Pi",
+    "P", r"\Theta", r"\Sigma", "T", r"\Upsilon", r"\Phi", "X", r"\Psi", r"\Omega",
+)
+_BOLD_GREEK_LOWER = (
+    r"\alpha", r"\beta", r"\gamma", r"\delta", r"\varepsilon", r"\zeta", r"\eta",
+    r"\theta", r"\iota", r"\kappa", r"\lambda", r"\mu", r"\nu", r"\xi", "o",
+    r"\pi", r"\rho", r"\varsigma", r"\sigma", r"\tau", r"\upsilon", r"\varphi",
+    r"\chi", r"\psi", r"\omega",
+)
+_GREEK_VARIANTS = (
+    r"\epsilon", r"\vartheta", r"\kappa", r"\phi", r"\varrho", r"\varpi",
+)
+_GREEK_VARIANT_CHARS = ("\u03f5", "\u03d1", "\u03f0", "\u03d5", "\u03f1", "\u03d6")
+_GREEK_UPPER_CHARS = (
+    "\u0391\u0392\u0393\u0394\u0395\u0396\u0397\u0398"
+    "\u0399\u039a\u039b\u039c\u039d\u039e\u039f\u03a0"
+    "\u03a1\u03f4\u03a3\u03a4\u03a5\u03a6\u03a7\u03a8\u03a9"
+)
+
+
+def _style_char_to_unicode(ch: str, scr: str, sty: str) -> str:
+    """Convert an OMML styled char to its true Unicode Mathematical Alphanumeric
+    codepoint so ``OMML2MML.XSL`` under ``libxslt`` does not corrupt it via
+    UTF-16 surrogate-pair ``translate()``."""
+    if scr == "script" and "A" <= ch <= "Z":
+        return _SCRIPT_BMP_INV.get(ch, chr(0x1D49C + ord(ch) - ord("A")))
+    if scr == "double-struck" and "A" <= ch <= "Z":
+        return _DOUBLE_STRUCK_BMP_INV.get(ch, chr(0x1D538 + ord(ch) - ord("A")))
+    if sty in ("b", "bi"):
+        bold_it = (sty == "bi")
+        if "A" <= ch <= "Z":
+            return chr((0x1D468 if bold_it else 0x1D400) + ord(ch) - ord("A"))
+        if "a" <= ch <= "z":
+            return chr((0x1D482 if bold_it else 0x1D41A) + ord(ch) - ord("a"))
+        if "0" <= ch <= "9":
+            return chr(0x1D7CE + ord(ch) - ord("0"))
+        if "\u03b1" <= ch <= "\u03c9":
+            return chr((0x1D736 if bold_it else 0x1D6C2) + ord(ch) - 0x03B1)
+        idx = _GREEK_UPPER_CHARS.find(ch)
+        if idx >= 0:
+            return chr((0x1D71C if bold_it else 0x1D6A8) + idx)
+        if ch in _GREEK_VARIANT_CHARS:
+            vidx = _GREEK_VARIANT_CHARS.index(ch)
+            return chr((0x1D750 if bold_it else 0x1D6DC) + vidx)
+    return ch
+
+
+_STD_TEX_OPS = {
+    "arg", "min", "max", "sin", "cos", "tan", "cot", "sec", "csc",
+    "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
+    "log", "ln", "exp", "lim", "sup", "inf", "det", "dim",
+    "ker", "gcd", "deg", "hom", "Pr",
+}
+
+
+def _preconvert_omml_styled_runs(node) -> None:
+    """Work around Microsoft ``OMML2MML.XSL`` bugs under ``libxslt`` before XSLT:
+    1. Pre-convert ``<m:sty>`` / ``<m:scr>`` styled runs into Unicode math
+       alphanumerics so ``OMML2MML.XSL`` never runs its broken UTF-16
+       ``translate()`` tables (which drop/garble bold letters).
+    2. Flatten multi-``<m:e>`` ``<m:d>`` delimiters into a single ``<m:e>``
+       with explicit separator runs so ``OMML2MML.XSL`` never replaces
+       ``sepChr`` (``,``, ``−``, ``≤``, ``‖``, ``>``, ``+``) with ``|``.
+    3. Mark bare standard operator runs (``min``, ``max``, ``sin``, ``log``,
+       etc.) upright (``sty="p"``) so they do not split into italic letters.
+    """
+    m_r = f"{{{M_NS}}}r"
+    m_rpr = f"{{{M_NS}}}rPr"
+    m_sty = f"{{{M_NS}}}sty"
+    m_scr = f"{{{M_NS}}}scr"
+    m_val = f"{{{M_NS}}}val"
+    m_t = f"{{{M_NS}}}t"
+    m_d = f"{{{M_NS}}}d"
+    m_dpr = f"{{{M_NS}}}dPr"
+    m_sep = f"{{{M_NS}}}sepChr"
+    m_e = f"{{{M_NS}}}e"
+
+    # 1. Flatten multi-<m:e> delimiters bottom-up to preserve true sepChr
+    for d in reversed(node.findall(f".//{m_d}")):
+        es = [c for c in d if c.tag == m_e]
+        if len(es) <= 1:
+            continue
+        dpr = d.find(m_dpr)
+        sep_el = dpr.find(m_sep) if dpr is not None else None
+        # ECMA-376 default sepChr is "|" when <m:sepChr> is omitted
+        sep_ch = "|" if sep_el is None else (sep_el.get(m_val) or "")
+        first_e = es[0]
+        for extra_e in es[1:]:
+            if sep_ch:
+                sep_r = etree.Element(m_r)
+                sep_t = etree.SubElement(sep_r, m_t)
+                sep_t.set(XML_SPACE, "preserve")
+                sep_t.text = sep_ch
+                first_e.append(sep_r)
+            for child in list(extra_e):
+                first_e.append(child)
+            d.remove(extra_e)
+        if dpr is None:
+            dpr = etree.Element(m_dpr)
+            d.insert(0, dpr)
+        if sep_el is None:
+            sep_el = etree.SubElement(dpr, m_sep)
+        sep_el.set(m_val, "")
+
+    # 2 & 3. Pre-convert styled runs & preserve upright standard math operators
+    bad_scrs = {"script", "double-struck", "fraktur", "sans-serif", "monospace"}
+    for r in node.findall(f".//{m_r}"):
+        rpr = r.find(m_rpr)
+        sty_el = rpr.find(m_sty) if rpr is not None else None
+        scr_el = rpr.find(m_scr) if rpr is not None else None
+        sty = sty_el.get(m_val, "") if sty_el is not None else ""
+        scr = scr_el.get(m_val, "") if scr_el is not None else ""
+        if sty in ("b", "bi") or scr in bad_scrs:
+            for t in r.findall(m_t):
+                if t.text:
+                    t.text = "".join(_style_char_to_unicode(c, scr, sty) for c in t.text)
+            if sty_el is not None:
+                rpr.remove(sty_el)
+            if scr_el is not None:
+                rpr.remove(scr_el)
+            if rpr is not None and len(rpr) == 0:
+                r.remove(rpr)
+        elif not sty and not scr:
+            t_els = r.findall(m_t)
+            full_txt = "".join(t.text or "" for t in t_els).strip()
+            if full_txt in _STD_TEX_OPS:
+                if rpr is None:
+                    rpr = etree.Element(m_rpr)
+                    r.insert(0, rpr)
+                etree.SubElement(rpr, m_sty, {m_val: "p"})
+
+
+def _map_math_alphanum(ch: str) -> str | None:
+    """Map Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF + BMP) to LaTeX."""
+    if ch in _SCRIPT_BMP:
+        return rf"\mathcal{{{_SCRIPT_BMP[ch]}}}"
+    if ch in _DOUBLE_STRUCK_BMP:
+        return rf"\mathbb{{{_DOUBLE_STRUCK_BMP[ch]}}}"
+    if ch == "\u210e":  # italic h
+        return "h"
+    cp = ord(ch)
+    # Bold A-Z, a-z
+    if 0x1D400 <= cp <= 0x1D419:
+        return rf"\mathbf{{{chr(ord('A') + cp - 0x1D400)}}}"
+    if 0x1D41A <= cp <= 0x1D433:
+        return rf"\mathbf{{{chr(ord('a') + cp - 0x1D41A)}}}"
+    # Italic A-Z, a-z
+    if 0x1D434 <= cp <= 0x1D44D:
+        return chr(ord("A") + cp - 0x1D434)
+    if 0x1D44E <= cp <= 0x1D467:
+        return chr(ord("a") + cp - 0x1D44E)
+    # Bold Italic A-Z, a-z
+    if 0x1D468 <= cp <= 0x1D481:
+        return rf"\boldsymbol{{{chr(ord('A') + cp - 0x1D468)}}}"
+    if 0x1D482 <= cp <= 0x1D49B:
+        return rf"\boldsymbol{{{chr(ord('a') + cp - 0x1D482)}}}"
+    # Script / Calligraphic A-Z, a-z (and bold script)
+    if 0x1D49C <= cp <= 0x1D4B5:
+        return rf"\mathcal{{{chr(ord('A') + cp - 0x1D49C)}}}"
+    if 0x1D4D0 <= cp <= 0x1D4E9:
+        return rf"\mathcal{{{chr(ord('A') + cp - 0x1D4D0)}}}"
+    # Double-struck A-Z
+    if 0x1D538 <= cp <= 0x1D551:
+        return rf"\mathbb{{{chr(ord('A') + cp - 0x1D538)}}}"
+    # Bold digits 0-9
+    if 0x1D7CE <= cp <= 0x1D7D7:
+        return rf"\mathbf{{{chr(ord('0') + cp - 0x1D7CE)}}}"
+    # Bold / Bold-Italic / Italic uppercase Greek
+    if 0x1D6A8 <= cp <= 0x1D6C0:
+        return rf"\boldsymbol{{{_BOLD_GREEK_UPPER[cp - 0x1D6A8]}}}"
+    if 0x1D71C <= cp <= 0x1D734:
+        return rf"\boldsymbol{{{_BOLD_GREEK_UPPER[cp - 0x1D71C]}}}"
+    if 0x1D6E2 <= cp <= 0x1D6FA:
+        return _BOLD_GREEK_UPPER[cp - 0x1D6E2]
+    # Bold lowercase Greek (upright bold 1D6C2..1D6DA, bold italic 1D736..1D74E)
+    if 0x1D6C2 <= cp <= 0x1D6DA:
+        return rf"\boldsymbol{{{_BOLD_GREEK_LOWER[cp - 0x1D6C2]}}}"
+    if 0x1D736 <= cp <= 0x1D74E:
+        return rf"\boldsymbol{{{_BOLD_GREEK_LOWER[cp - 0x1D736]}}}"
+    # Italic lowercase Greek (1D6FC..1D714)
+    if 0x1D6FC <= cp <= 0x1D714:
+        return _BOLD_GREEK_LOWER[cp - 0x1D6FC]
+    # Bold / Bold-Italic / Italic Greek variant symbols (epsilon, vartheta, kappa, phi, varrho, varpi)
+    if 0x1D6DC <= cp <= 0x1D6E1:
+        return rf"\boldsymbol{{{_GREEK_VARIANTS[cp - 0x1D6DC]}}}"
+    if 0x1D750 <= cp <= 0x1D755:
+        return rf"\boldsymbol{{{_GREEK_VARIANTS[cp - 0x1D750]}}}"
+    if 0x1D716 <= cp <= 0x1D71B:
+        return _GREEK_VARIANTS[cp - 0x1D716]
+    return None
 
 _GREEK = {
     "\u03b1": r"\alpha", "\u03b2": r"\beta", "\u03b3": r"\gamma",
@@ -93,10 +304,22 @@ def find_omml2mml_xsl() -> str:
 def _load_omml_to_mathml():
     try:
         xslt = etree.XSLT(etree.parse(find_omml2mml_xsl()))
-        return lambda eq: xslt(etree.fromstring(etree.tostring(eq))).getroot()
+
+        def _xsl_convert(eq):
+            node = etree.fromstring(etree.tostring(eq))
+            _preconvert_omml_styled_runs(node)
+            return xslt(node).getroot()
+
+        return _xsl_convert
     except FileNotFoundError:
         from omml_converter.omml_to_mathml import omml_to_mathml
-        return omml_to_mathml
+
+        def _py_convert(eq):
+            node = etree.fromstring(etree.tostring(eq))
+            _preconvert_omml_styled_runs(node)
+            return omml_to_mathml(node)
+
+        return _py_convert
 
 
 def _local(el) -> str:
@@ -104,10 +327,28 @@ def _local(el) -> str:
 
 
 def _map_token(text: str) -> str:
+    if not text:
+        return ""
     if text in _GREEK:
         return _GREEK[text]
     if text in _MO:
         return _MO[text]
+    if len(text) == 1:
+        ma = _map_math_alphanum(text)
+        if ma is not None:
+            return ma
+        return text
+    if any(ord(c) >= 0x80 or c in "{}" for c in text):
+        parts = []
+        for ch in text:
+            if ch in _GREEK:
+                parts.append(_GREEK[ch])
+            elif ch in _MO:
+                parts.append(_MO[ch])
+            else:
+                ma = _map_math_alphanum(ch)
+                parts.append(ma if ma is not None else ch)
+        return _join_latex(parts)
     return text
 
 
@@ -140,24 +381,84 @@ def _unwrap_outer_braces(s: str) -> str:
     return s
 
 
+def _is_normal_ascii_mi(el) -> str | None:
+    """Return single ASCII letter if ``el`` is ``<mi mathvariant='normal'>x</mi>``."""
+    if _local(el) != "mi":
+        return None
+    if (el.get("mathvariant") or "").strip().lower() != "normal":
+        return None
+    t = (el.text or "").strip()
+    if len(t) == 1 and t.isascii() and t.isalpha():
+        return t
+    return None
+
+
+def _render_seq(kids: list) -> str:
+    """Render a sequence of MathML children, collapsing consecutive upright
+    ``<mi mathvariant='normal'>`` ASCII letters emitted by ``OMML2MML.XSL``
+    (e.g. ``a``+``r``+``g``) back into ``\\mathrm{arg}``."""
+    parts: list[str] = []
+    i = 0
+    n = len(kids)
+    while i < n:
+        ch = _is_normal_ascii_mi(kids[i])
+        if ch is not None:
+            buf = [ch]
+            j = i + 1
+            while j < n:
+                ch2 = _is_normal_ascii_mi(kids[j])
+                if ch2 is None:
+                    break
+                buf.append(ch2)
+                j += 1
+            if len(buf) >= 2:
+                word = "".join(buf)
+                if word in _STD_TEX_OPS:
+                    parts.append(f"\\{word}")
+                else:
+                    parts.append(r"\mathrm{%s}" % word)
+                i = j
+                continue
+        parts.append(mathml_to_latex(kids[i]))
+        i += 1
+    return _join_latex(parts)
+
+
 def mathml_to_latex(el) -> str:
     """Small MathML -> LaTeX converter covering the structures OMML emits."""
     tag = _local(el)
     kids = list(el)
 
     if tag in ("math", "mrow", "mpadded", "mstyle", "mphantom", "semantics"):
-        return _join_latex([mathml_to_latex(c) for c in kids])
+        return _render_seq(kids)
 
     if tag == "mi":
         text = (el.text or "").strip()
+        if not text:
+            return ""
+        variant = (el.get("mathvariant") or "").strip().lower()
         if text in _GREEK:
-            return _GREEK[text]
-        if len(text) > 1 and text.isalpha():
+            g = _GREEK[text]
+            if variant in ("bold", "bold-italic"):
+                return rf"\boldsymbol{{{g}}}"
+            return g
+        if text in _MO:
+            return _MO[text]
+        mapped = _map_token(text)
+        if mapped != text:
+            return mapped
+        if variant in ("bold", "bold-italic"):
+            return rf"\mathbf{{{text}}}"
+        if variant == "script":
+            return rf"\mathcal{{{text}}}"
+        if variant == "double-struck":
+            return rf"\mathbb{{{text}}}"
+        if len(text) > 1 and text.isascii() and text.isalpha():
             return r"\mathrm{%s}" % text
         return text
 
     if tag == "mn":
-        return (el.text or "").strip()
+        return _map_token((el.text or "").strip())
 
     if tag == "mo":
         text = (el.text or "").strip()
@@ -176,7 +477,7 @@ def mathml_to_latex(el) -> str:
                                    mathml_to_latex(kids[1]))
 
     if tag == "msqrt":
-        return r"\sqrt{%s}" % _join_latex([mathml_to_latex(c) for c in kids])
+        return r"\sqrt{%s}" % _render_seq(kids)
 
     if tag == "mroot" and len(kids) == 2:
         return r"\sqrt[%s]{%s}" % (mathml_to_latex(kids[1]),
@@ -235,8 +536,10 @@ def mathml_to_latex(el) -> str:
     if tag == "mfenced":
         open_ch = el.get("open", "(")
         close_ch = el.get("close", ")")
+        open_tex = _MO.get(open_ch, open_ch) if open_ch else "."
+        close_tex = _MO.get(close_ch, close_ch) if close_ch else "."
         body = ",".join(mathml_to_latex(c) for c in kids)
-        return r"\left%s%s\right%s" % (open_ch, body, close_ch)
+        return r"\left%s%s\right%s" % (open_tex, body, close_tex)
 
     if tag == "mtable":
         rows = []
@@ -246,14 +549,15 @@ def mathml_to_latex(el) -> str:
         return r"\begin{matrix}%s\end{matrix}" % r" \\ ".join(rows)
 
     if tag in ("mtr", "mtd"):
-        return _join_latex([mathml_to_latex(c) for c in kids])
+        return _render_seq(kids)
 
-    return _join_latex([mathml_to_latex(c) for c in kids]) or (el.text or "")
+    return _render_seq(kids) or (el.text or "")
 
 
 def omml_to_latex(element, transform) -> str:
     """Convert one ``m:oMath`` element to a LaTeX string."""
     node = etree.fromstring(etree.tostring(element))
+    _preconvert_omml_styled_runs(node)
     mathml = transform(node).getroot()
     return mathml_to_latex(mathml).strip()
 

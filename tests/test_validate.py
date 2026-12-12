@@ -329,6 +329,19 @@ class TestWmfRedErrorDetection(unittest.TestCase):
         self.assertIsNotNone(inspect_wmf_mojibake(build_font_wmf("Times New Roman", gbk_bytes)))
         # Same high-bit bytes in Symbol font (extensible brackets) -> NOT mojibake
         self.assertIsNone(inspect_wmf_mojibake(build_font_wmf("Symbol", b"\xe9\xf9\xea\xfa\xeb\xfb")))
+        # CJK system font name encoded in GBK ("宋体") drawing math fence glyphs -> NOT mojibake
+        header = struct.pack("<HHHIHHI", 1, 9, 0x0300, 0, 0, 0, 0)
+        face_gbk = "宋体".encode("gbk") + b"\x00"
+        if len(face_gbk) % 2:
+            face_gbk += b"\x00"
+        create_cjk = struct.pack("<IH", 3 + 9 + len(face_gbk) // 2, 0x02fb) + (b"\x00" * 18) + face_gbk
+        select_0 = struct.pack("<IHH", 4, 0x012d, 0)
+        raw_fence = b"\xa1\xac\xa1\xac"
+        textout_cjk = struct.pack("<IHhhHH", 7 + len(raw_fence) // 2, 0x0a32, 0, 0, len(raw_fence), 0) + raw_fence
+        eof = struct.pack("<IH", 3, 0)
+        self.assertIsNone(inspect_wmf_mojibake(header + create_cjk + select_0 + textout_cjk + eof))
+        # Repeated single accented glyph (e.g. repeated symbol glyph) -> NOT mojibake
+        self.assertIsNone(inspect_wmf_mojibake(build_font_wmf("Times New Roman", b"\xe8\xe8\xe8\xe8")))
 
 
 if __name__ == "__main__":
