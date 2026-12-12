@@ -58,6 +58,7 @@ W = W_NS
 CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 SLOT_PREFIX = "DOCX2MT_SLOT_"
 _SLOT_RE = re.compile(r"^DOCX2MT_SLOT_(\d+)$")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fa5]")
 
 _CONTENT_TYPES_BY_EXT = {
     "bin": "application/vnd.openxmlformats-officedocument.oleObject",
@@ -150,8 +151,8 @@ def _text_nodes_for_slice(runs, spans, start: int, end: int):
     return nodes
 
 
-def _iter_table_formula_groups(root, style_meta: dict):
-    """Yield ``(para, runs, matches)`` deterministically for table-cell LaTeX formulas."""
+def _iter_table_formula_groups(root, style_meta: dict, *, skip_cjk: bool = False):
+    """Yield ``(para, runs, full, valid, skipped_cjk)`` deterministically for table formulas."""
     ignorable = {f"{{{W}}}proofErr"}
     for para in root.iter(f"{{{W}}}p"):
         if in_mc_fallback(para) or not is_in_table(para):
@@ -177,6 +178,7 @@ def _iter_table_formula_groups(root, style_meta: dict):
             if "$" not in full and "\\[" not in full and "\\(" not in full:
                 continue
             valid = []
+            skipped_cjk = 0
             for m in FORMULA_RE.finditer(full):
                 display = m.group(1) is not None or m.group(2) is not None
                 is_paren_inline = m.group(3) is not None
@@ -186,18 +188,23 @@ def _iter_table_formula_groups(root, style_meta: dict):
                 tex = raw_tex.strip()
                 if not tex:
                     continue
+                if skip_cjk and _CJK_CHAR_RE.search(tex):
+                    skipped_cjk += 1
+                    continue
                 valid.append((m, display, tex))
-            if valid:
-                yield para, runs, full, valid
+            if valid or skipped_cjk:
+                yield para, runs, full, valid, skipped_cjk
 
 
-def extract_table_formulas(docx: str) -> list[dict]:
+def extract_table_formulas(docx: str, *, skip_cjk: bool = False) -> list[dict]:
     """Return ordered descriptors of all LaTeX formulas inside table cells."""
     items = read_docx_items(docx)
     style_meta = collect_style_metadata(items)
     root = etree.fromstring(items["word/document.xml"])
     out: list[dict] = []
-    for _para, _runs, _full, valid in _iter_table_formula_groups(root, style_meta):
+    for _para, _runs, _full, valid, _skip in _iter_table_formula_groups(
+        root, style_meta, skip_cjk=skip_cjk
+    ):
         for _m, display, tex in valid:
             out.append({"slot": len(out), "display": display, "tex": tex})
     return out
@@ -401,7 +408,12 @@ def _clone_and_rebind_run(
     return run_copy
 
 
-def transplant_from_donor(target_docx: str, donor_docx: str) -> dict:
+def transplant_from_donor(
+    target_docx: str,
+    donor_docx: str,
+    *,
+    skip_cjk: bool = False,
+) -> dict:
     """Transplant rendered MathType OLE objects from ``donor_docx`` back into ``target_docx`` tables."""
     target_items = read_docx_items(target_docx)
     donor_items = read_docx_items(donor_docx)
@@ -431,8 +443,14 @@ def transplant_from_donor(target_docx: str, donor_docx: str) -> dict:
     slot_idx = 0
     transplanted = 0
     failed = 0
+    skipped_cjk_total = 0
 
-    for para, runs, full, valid in _iter_table_formula_groups(target_root, style_meta):
+    for para, runs, full, valid, sk_cjk in _iter_table_formula_groups(
+        target_root, style_meta, skip_cjk=skip_cjk
+    ):
+        skipped_cjk_total += sk_cjk
+        if not valid:
+            continue
         anchor = runs[0]
         spans = _run_spans(runs)
         new_nodes: list[etree._Element] = []
@@ -487,6 +505,7 @@ def transplant_from_donor(target_docx: str, donor_docx: str) -> dict:
         "found": slot_idx,
         "transplanted": transplanted,
         "failed": failed,
+        "skipped_cjk": skipped_cjk_total,
         "ole_files_copied": counters["ole"],
         "media_files_copied": counters["media"],
     }
@@ -495,14 +514,27 @@ def transplant_from_donor(target_docx: str, donor_docx: str) -> dict:
 def transplant_table_formulas(
     target_docx: str,
     render_fn: Callable[[str, str], dict],
+    *,
+    skip_cjk: bool = False,
 ) -> dict:
     """Extract table formulas, render via ``render_fn(in_docx, out_docx)``, and transplant back."""
-    formulas = extract_table_formulas(target_docx)
+    items = read_docx_items(target_docx)
+    style_meta = collect_style_metadata(items)
+    root = etree.fromstring(items["word/document.xml"])
+    formulas: list[dict] = []
+    skipped_cjk_total = 0
+    for _para, _runs, _full, valid, sk_cjk in _iter_table_formula_groups(
+        root, style_meta, skip_cjk=skip_cjk
+    ):
+        skipped_cjk_total += sk_cjk
+        for _m, display, tex in valid:
+            formulas.append({"slot": len(formulas), "display": display, "tex": tex})
     if not formulas:
         return {
             "found": 0,
             "transplanted": 0,
             "failed": 0,
+            "skipped_cjk": skipped_cjk_total,
             "ole_files_copied": 0,
             "media_files_copied": 0,
         }
@@ -517,11 +549,12 @@ def transplant_table_formulas(
                 "found": len(formulas),
                 "transplanted": 0,
                 "failed": len(formulas),
+                "skipped_cjk": skipped_cjk_total,
                 "ole_files_copied": 0,
                 "media_files_copied": 0,
                 "render_report": render_rep,
             }
-        rep = transplant_from_donor(target_docx, donor_out)
+        rep = transplant_from_donor(target_docx, donor_out, skip_cjk=skip_cjk)
         rep["render_report"] = render_rep
         return rep
     finally:

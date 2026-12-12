@@ -22,6 +22,7 @@ param(
     [int]$ChunkSize = 50,
     [switch]$Resume,
     [switch]$IncludeTables,
+    [switch]$SkipCjk,
     [string]$ProgressPath = ""
 )
 
@@ -33,6 +34,7 @@ $doc = $null
 $nConv = 0
 $nFail = 0
 $nSkipTable = 0
+$nSkipCjk = 0
 $nRenumber = 0
 $nStrip = 0
 $warnings = [System.Collections.Generic.List[string]]::new()
@@ -64,6 +66,7 @@ function Write-Result([bool]$ok, [string]$message) {
         converted        = $nConv
         failed           = $nFail
         skipped_in_table = $nSkipTable
+        skipped_cjk      = $nSkipCjk
         renumbered       = $nRenumber
         stripped         = $nStrip
         renumber_chapter = $RenumberChapter
@@ -190,6 +193,12 @@ function Convert-Paragraph([int]$pi) {
         if ($q1 -lt 0) { break }
         $q2 = Find-TextIn '\]' ($q1 + 2) $pEnd
         if ($q2 -lt 0) { break }
+        $texB = $doc.Range($q1 + 2, $q2).Text
+        if ($SkipCjk -and $texB -match '[\u4e00-\u9fa5]') {
+            $script:nSkipCjk += 1
+            $searchFrom = $q2 + 2
+            continue
+        }
         $lenB = ($q2 + 2) - $q1
         $rngB = $doc.Range($q1, $q1 + $lenB)
         $beforeB = $doc.InlineShapes.Count
@@ -226,6 +235,11 @@ function Convert-Paragraph([int]$pi) {
         if ($q2 -lt 0) { break }
         $texP = $doc.Range($q1 + 2, $q2).Text.Trim()
         if ([string]::IsNullOrEmpty($texP)) {
+            $searchFrom = $q2 + 2
+            continue
+        }
+        if ($SkipCjk -and $texP -match '[\u4e00-\u9fa5]') {
+            $script:nSkipCjk += 1
             $searchFrom = $q2 + 2
             continue
         }
@@ -294,6 +308,11 @@ function Convert-Paragraph([int]$pi) {
             $p4 = Find-DollarIn ($p3 + 1) $pEnd
             if ($p4 -ne ($p3 + 1)) { $searchFrom = $p1 + 1; continue }
             $tex = $doc.Range($p1 + 2, $p3).Text
+            if ($SkipCjk -and $tex -match '[\u4e00-\u9fa5]') {
+                $script:nSkipCjk += 1
+                $searchFrom = $p4 + 1
+                continue
+            }
             $len = ($p4 + 1) - $p1
             $repl = '\[' + $tex + '\]'
         }
@@ -301,6 +320,11 @@ function Convert-Paragraph([int]$pi) {
             $tex = $doc.Range($p1 + 1, $p2).Text
             if (Test-LikelyCurrency $tex) {
                 $searchFrom = $p1 + 1
+                continue
+            }
+            if ($SkipCjk -and $tex -match '[\u4e00-\u9fa5]') {
+                $script:nSkipCjk += 1
+                $searchFrom = $p2 + 1
                 continue
             }
             $len = ($p2 + 1) - $p1

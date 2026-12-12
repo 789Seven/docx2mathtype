@@ -124,8 +124,8 @@ class TestSanitizeDocx(unittest.TestCase):
         try:
             rep = sanitize(path)
             texts = _para_texts(path)
-            self.assertEqual(texts[0], r"$$\begin{matrix}a &= b \\ &= c\end{matrix}$$")
-            self.assertEqual(texts[1], r"$$\begin{matrix}x=1 \\ y=2\end{matrix}$$")
+            self.assertEqual(texts[0], r"$$\begin{array}{rcl}a & = & b \\ & = & c\end{array}$$")
+            self.assertEqual(texts[1], r"$$\begin{array}{c}x=1 \\ y=2\end{array}$$")
             self.assertEqual(rep["cjk_only_formula"], 1)
             cmds = {u["command"] for u in rep["unsupported_latex"]}
             self.assertEqual(cmds, {r"\ce{}", r"\SI{}", r"\newcommand"})
@@ -147,10 +147,10 @@ class TestSanitizeDocx(unittest.TestCase):
             rep = sanitize(path)
             texts = _para_texts(path)
             self.assertEqual(rep["bare_env_wrapped"], 2)
-            self.assertIn(r"$$\begin{matrix}x&=1 \\ y&=2\end{matrix}$$", texts[0])
+            self.assertIn(r"$$\begin{array}{rcl}x & = & 1 \\ y & = & 2\end{array}$$", texts[0])
             self.assertIn("(1)", texts[0])
             self.assertIn(r"$$z=3$$", texts[1])
-            self.assertIn(r"$$\begin{matrix}a&=&b \\ c&=&d\end{matrix}$$", texts[2])
+            self.assertIn(r"$$\begin{array}{rcl}a&=&b \\ c&=&d\end{array}$$", texts[2])
             cmds = {u["command"] for u in rep["unsupported_latex"]}
             self.assertNotIn("alignat/eqnarray", cmds)
             self.assertTrue(any("bare LaTeX environment" in w for w in rep["warnings"]))
@@ -169,9 +169,9 @@ class TestSanitizeDocx(unittest.TestCase):
             texts = _para_texts(path)
             self.assertEqual(rep["bare_env_wrapped"], 2)
             self.assertGreaterEqual(rep["total"], 2)
-            self.assertEqual(texts[0], r"设 $x$ 满足 $$\begin{matrix}x&=1 \\ y&=2\end{matrix}$$")
+            self.assertEqual(texts[0], r"设 $x$ 满足 $$\begin{array}{rcl}x & = & 1 \\ y & = & 2\end{array}$$")
             self.assertEqual(texts[1], r"$$z=3$$")
-            self.assertEqual(texts[2], r"$$\begin{matrix}a&=b \\ &=c\end{matrix}$$")
+            self.assertEqual(texts[2], r"$$\begin{array}{rcl}a & = & b \\ & = & c\end{array}$$")
         finally:
             os.remove(path)
 
@@ -190,7 +190,7 @@ class TestSanitizeDocx(unittest.TestCase):
             self.assertEqual(rep["multiline_bare_env_merged"], 1)
             self.assertEqual(rep["bare_env_wrapped"], 1)
             self.assertEqual(len(texts), 2)
-            self.assertIn(r"$$\begin{matrix} x &= 1 \\ y &= 2 \end{matrix}$$", texts[0])
+            self.assertIn(r"$$\begin{array}{rcl}x & = & 1 \\ y & = & 2\end{array}$$", texts[0])
             self.assertIn("(1)", texts[0])
             xml = zipfile.ZipFile(path).read("word/document.xml").decode("utf-8")
             self.assertIn("<w:tab", xml)
@@ -211,7 +211,7 @@ class TestSanitizeDocx(unittest.TestCase):
             rep = sanitize(path)
             texts = _para_texts(path)
             self.assertEqual(rep["multiline_bare_env_merged"], 1)
-            self.assertIn(r"x &= 1 \\ y &= 2", texts[0])
+            self.assertIn(r"x & = & 1 \\ y & = & 2", texts[0])
             self.assertNotIn("first eq", texts[0])
         finally:
             os.remove(path)
@@ -234,8 +234,42 @@ class TestSanitizeDocx(unittest.TestCase):
             self.assertIn(r"$T \le 85^{\circ}\mathrm{C}$", texts[0])
             self.assertIn(r"$\alpha x + \beta = 30^{\circ}$", texts[0])
             self.assertIn(r"$\mathbf{v} = \mathrm{arg\,max} f$", texts[0])
-            self.assertEqual(texts[1], r"$$\begin{matrix}a &= b\end{matrix}$$")
+            self.assertEqual(texts[1], r"$$\begin{array}{rcl}a & = & b\end{array}$$")
             self.assertEqual(texts[2], "echo $HOME and $PATH")
+        finally:
+            os.remove(path)
+
+    def test_nested_cjk_in_subscript_and_fraction_is_never_broken(self):
+        # Pure nested CJK stays intact (no broken braces)
+        s1 = r"$P_{\text{总}} = 10$"
+        out1, n1 = split_cjk_formulas(s1)
+        self.assertEqual(out1, s1)
+        self.assertEqual(n1, 0)
+
+        s2 = r"$\frac{\text{输出}}{\text{输入}}$"
+        out2, n2 = split_cjk_formulas(s2)
+        self.assertEqual(out2, s2)
+        self.assertEqual(n2, 0)
+
+        # Mixed top-level + nested CJK moves ONLY top-level CJK out!
+        s3 = r"$\text{效率} = \frac{\text{输出}}{\text{输入}}$"
+        out3, n3 = split_cjk_formulas(s3)
+        self.assertEqual(out3, r"效率 $= \frac{\text{输出}}{\text{输入}}$")
+        self.assertEqual(n3, 1)
+
+        body = (
+            r'<w:p><w:r><w:t>$P_{\text{总}} = \frac{\text{输出}}{\text{输入}}$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\begin{multline}a + b \\ + c\end{multline}$$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\begin{aligned}x &amp;\le 1 \\ y + z &amp;\ge 200\end{aligned}$$</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertEqual(rep["cjk_nested_preserved"], 1)
+            self.assertEqual(texts[0], r"$P_{\text{总}} = \frac{\text{输出}}{\text{输入}}$")
+            self.assertEqual(texts[1], r"$$\begin{array}{l}a + b \\ + c\end{array}$$")
+            self.assertEqual(texts[2], r"$$\begin{array}{rcl}x & \le & 1 \\ y + z & \ge & 200\end{array}$$")
         finally:
             os.remove(path)
 

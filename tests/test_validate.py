@@ -309,6 +309,27 @@ class TestWmfRedErrorDetection(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_wmf_mojibake_detector_distinguishes_text_font_from_symbol_font(self):
+        from docx2mathtype.validate import inspect_wmf_mojibake
+
+        def build_font_wmf(face: str, raw_bytes: bytes) -> bytes:
+            header = struct.pack("<HHHIHHI", 1, 9, 0x0300, 0, 0, 0, 0)
+            face_b = face.encode("cp1252") + b"\x00"
+            if len(face_b) % 2:
+                face_b += b"\x00"
+            create_font = struct.pack("<IH", 3 + 9 + len(face_b) // 2, 0x02fb) + (b"\x00" * 18) + face_b
+            select_font = struct.pack("<IHH", 4, 0x012d, 0)
+            padded = raw_bytes + (b"\x00" if len(raw_bytes) % 2 else b"")
+            textout = struct.pack("<IHhhHH", 7 + len(padded) // 2, 0x0a32, 0, 0, len(raw_bytes), 0) + padded
+            eof = struct.pack("<IH", 3, 0)
+            return header + create_font + select_font + textout + eof
+
+        # GBK bytes of "输出" in Times New Roman -> detected as mojibake
+        gbk_bytes = "总输出".encode("gbk")
+        self.assertIsNotNone(inspect_wmf_mojibake(build_font_wmf("Times New Roman", gbk_bytes)))
+        # Same high-bit bytes in Symbol font (extensible brackets) -> NOT mojibake
+        self.assertIsNone(inspect_wmf_mojibake(build_font_wmf("Symbol", b"\xe9\xf9\xea\xfa\xeb\xfb")))
+
 
 if __name__ == "__main__":
     unittest.main()

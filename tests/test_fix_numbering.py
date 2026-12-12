@@ -193,6 +193,23 @@ class TestFixNumbering(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_offline_mc_fallback_omath_does_not_block_display_number_tabs(self):
+        mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+        body = (
+            f'<w:p xmlns:mc="{mc}"><mc:AlternateContent>'
+            f'<mc:Choice Requires="mtype">{_obj()}</mc:Choice>'
+            f'<mc:Fallback>{_omath("x^2")}</mc:Fallback>'
+            f'</mc:AlternateContent><w:r><w:t> (3)</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = ensure_number_tabs(path)
+            self.assertEqual(rep["tabs_added"], 1)
+            out = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            self.assertEqual(len(out.findall(f".//{{{W}}}tabs")), 1)
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

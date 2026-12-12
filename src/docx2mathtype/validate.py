@@ -329,6 +329,81 @@ def inspect_emf_red_text(data: bytes) -> list[str]:
 
 
 _RED_TEX_RE = re.compile(r"\\|<red")
+_ACCENTED_LATIN_RE = re.compile(r"[\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff]")
+_MOJIBAKE_PAIR_RE = re.compile(
+    r"[\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff][\u00a1-\u00ff]"
+    r"|[\u00a1-\u00ff][\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff]"
+)
+
+
+_MATH_SYMBOL_FONT_RE = re.compile(
+    r"^(?:symbol|mt extra|euclid|wingdings|webdings|marlett|fences|cmsy|cmex|cmmi)",
+    re.I,
+)
+_WMF_CREATE_OBJ_FUNCS = {0x02fa, 0x02fc, 0x06fe, 0x00f7, 0x01f9, 0x06ff, 0x0142}
+
+
+def inspect_wmf_mojibake(data: bytes) -> str | None:
+    """Detect suspected GBK-as-Latin-1 mojibake (e.g. ``×ÜÊä³ö``) in WMF text draws.
+
+    Tracks the WMF GDI object table so math-glyph fonts (``Symbol``, ``MT Extra``,
+    ``Euclid *``) used for extensible brackets and integrals are excluded.
+    """
+    if len(data) < 22:
+        return None
+    off = 22 if data[:4] == b"\xd7\xcd\xc6\x9a" else 0
+    if off + 18 > len(data):
+        return None
+    _hdr_type, hdr_size, _ver = struct.unpack_from("<HHH", data, off)
+    if hdr_size < 9:
+        return None
+    pos = off + hdr_size * 2
+    objs: dict[int, tuple[str, str]] = {}
+    cur_font = ""
+    chunks: list[str] = []
+
+    def _alloc(kind: str, val: str) -> None:
+        slot = 0
+        while slot in objs:
+            slot += 1
+        objs[slot] = (kind, val)
+
+    while pos + 6 <= len(data):
+        rsize, rfunc = struct.unpack_from("<IH", data, pos)
+        if rsize < 3 or pos + rsize * 2 > len(data) or rfunc == 0:
+            break
+        if rfunc == 0x02fb and pos + 24 <= pos + rsize * 2:  # META_CREATEFONTINDIRECT
+            face_raw = data[pos + 24:pos + rsize * 2].split(b"\x00", 1)[0]
+            face = face_raw.decode("cp1252", errors="replace").strip()
+            _alloc("font", face)
+        elif rfunc in _WMF_CREATE_OBJ_FUNCS:
+            _alloc("other", "")
+        elif rfunc == 0x01f0 and pos + 8 <= len(data):  # META_DELETEOBJECT
+            slot = struct.unpack_from("<H", data, pos + 6)[0]
+            objs.pop(slot, None)
+        elif rfunc == 0x012d and pos + 8 <= len(data):  # META_SELECTOBJECT
+            slot = struct.unpack_from("<H", data, pos + 6)[0]
+            if slot in objs and objs[slot][0] == "font":
+                cur_font = objs[slot][1]
+        elif not _MATH_SYMBOL_FONT_RE.match(cur_font):
+            if rfunc == 0x0a32 and pos + 14 <= len(data):  # META_EXTTEXTOUT
+                _y, _x, count, opts = struct.unpack_from("<hhHH", data, pos + 6)
+                text_off = pos + 14 + (8 if (opts & 0x0006) else 0)
+                if count > 0 and text_off + count <= pos + rsize * 2:
+                    txt = data[text_off:text_off + count].decode("cp1252", errors="replace").replace("\x00", "")
+                    if txt:
+                        chunks.append(txt)
+            elif rfunc == 0x0521 and pos + 8 <= len(data):  # META_TEXTOUT
+                count = struct.unpack_from("<H", data, pos + 6)[0]
+                if count > 0 and pos + 8 + count <= pos + rsize * 2:
+                    txt = data[pos + 8:pos + 8 + count].decode("cp1252", errors="replace").replace("\x00", "")
+                    if txt:
+                        chunks.append(txt)
+        pos += rsize * 2
+    joined = "".join(chunks)
+    if len(_ACCENTED_LATIN_RE.findall(joined)) >= 2 and _MOJIBAKE_PAIR_RE.search(joined):
+        return "".join(ch for ch in joined if ord(ch) >= 0x80)[:60]
+    return None
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -426,6 +501,8 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
             "details": [],
             "colored_count": 0,
             "colored_details": [],
+            "mojibake_count": 0,
+            "mojibake_details": [],
             "missing_previews": 0,
             "unsupported_previews": 0,
             "unchecked_previews": 0,
@@ -443,6 +520,7 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
     doc_root = etree.fromstring(doc_bytes)
     error_details: list[dict] = []
     colored_details: list[dict] = []
+    mojibake_details: list[dict] = []
     missing_previews = 0
     unsupported_previews = 0
     for obj in doc_root.iter(f"{{{W_NS}}}object"):
@@ -476,6 +554,10 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
                     error_details.append({"media": media_path, "text": joined})
                 else:
                     colored_details.append({"media": media_path, "text": joined})
+            if lower.endswith(".wmf"):
+                moji = inspect_wmf_mojibake(data)
+                if moji:
+                    mojibake_details.append({"media": media_path, "text": moji})
         elif lower.endswith(".png"):
             result = inspect_png_red(data)
             if result is None:
@@ -489,6 +571,8 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
         "details": error_details[:20],
         "colored_count": len(colored_details),
         "colored_details": colored_details[:20],
+        "mojibake_count": len(mojibake_details),
+        "mojibake_details": mojibake_details[:20],
         "missing_previews": missing_previews,
         "unsupported_previews": unsupported_previews,
         "unchecked_previews": missing_previews + unsupported_previews,
@@ -649,6 +733,14 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
             f"{red_errors['colored_count']} MathType object(s) contain red-colored "
             f"text without backslash (possibly intentional \\color{{red}}; check visually): {samples}"
         )
+    if red_errors["mojibake_count"] > 0:
+        samples = ", ".join(
+            (d["text"] or d["media"]) for d in red_errors["mojibake_details"][:3]
+        )
+        warnings.append(
+            f"{red_errors['mojibake_count']} MathType preview(s) contain suspected CJK mojibake "
+            f"(use --nested-cjk offline or omml): {samples}"
+        )
     if numbers and numbers != list(range(1, len(numbers) + 1)):
         errors.append(f"equation numbers not sequential: {numbers}")
     errors.extend(check_text_numbers(text_numbers))
@@ -693,6 +785,7 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
         "red_error_objects": red_errors["count"],
         "red_error_details": red_errors["details"],
         "red_colored_objects": red_errors["colored_count"],
+        "suspected_mojibake_objects": red_errors["mojibake_count"],
         "missing_previews": red_errors["missing_previews"],
         "unsupported_previews": red_errors["unsupported_previews"],
         "unchecked_previews": red_errors["unchecked_previews"],

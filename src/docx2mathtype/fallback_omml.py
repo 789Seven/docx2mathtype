@@ -108,6 +108,21 @@ def _convert_mml_children(el, container: etree._Element) -> None:
     tag = _local(el)
     kids = list(el)
 
+    if tag == "mrow" and len(kids) == 2:
+        # Handle latex2mathml's ``cases`` pattern: <mrow><mo fence="true">{</mo><mtable>...</mtable></mrow>
+        if _local(kids[0]) == "mo" and kids[0].get("fence") == "true" and _local(kids[1]) == "mtable":
+            beg = (kids[0].text or "").strip()
+            if beg:
+                d = _m_el("d")
+                dpr = etree.SubElement(d, _m("dPr"))
+                etree.SubElement(dpr, _m("begChr"), {_m("val"): beg})
+                etree.SubElement(dpr, _m("sepChr"), {_m("val"): ""})
+                etree.SubElement(dpr, _m("endChr"), {_m("val"): ""})
+                e = etree.SubElement(d, _m("e"))
+                _convert_mml_children(kids[1], e)
+                container.append(d)
+                return
+
     if tag in ("math", "mrow", "mstyle", "mpadded", "semantics", "mtd"):
         for c in kids:
             _convert_mml_children(c, container)
@@ -264,15 +279,34 @@ def _convert_mml_children(el, container: etree._Element) -> None:
 
     if tag == "mtable":
         mat = _m_el("m")
-        for tr in kids:
-            if _local(tr) != "mtr":
-                continue
+        rows = [tr for tr in kids if _local(tr) == "mtr"]
+        # Determine per-column horizontal alignment (ECMA-376 <m:mPr><m:mcs>)
+        col_aligns: list[str] = []
+        table_aligns = (el.get("columnalign") or "").split()
+        if rows:
+            first_tds = [td for td in rows[0] if _local(td) == "mtd"]
+            for col_i, td in enumerate(first_tds):
+                ca = td.get("columnalign") or (
+                    table_aligns[col_i] if col_i < len(table_aligns) else "center"
+                )
+                if ca not in ("left", "center", "right"):
+                    ca = "center"
+                col_aligns.append(ca)
+        if col_aligns:
+            mpr = etree.SubElement(mat, _m("mPr"))
+            mcs = etree.SubElement(mpr, _m("mcs"))
+            for ca in col_aligns:
+                mc = etree.SubElement(mcs, _m("mc"))
+                mcpr = etree.SubElement(mc, _m("mcPr"))
+                etree.SubElement(mcpr, _m("count"), {_m("val"): "1"})
+                etree.SubElement(mcpr, _m("mcJc"), {_m("val"): ca})
+        for tr in rows:
             mr = etree.SubElement(mat, _m("mr"))
             for td in tr:
                 if _local(td) != "mtd":
                     continue
-                mc = etree.SubElement(mr, _m("mc"))
-                e = etree.SubElement(mc, _m("e"))
+                # ECMA-376: <m:mr> directly contains <m:e> elements (NOT <m:mc>)
+                e = etree.SubElement(mr, _m("e"))
                 _convert_mml_children(td, e)
         container.append(mat)
         return

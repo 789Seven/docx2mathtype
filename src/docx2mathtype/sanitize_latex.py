@@ -1,11 +1,12 @@
 """Pre-sanitize LaTeX text in a docx before MathType conversion.
 
 Operations:
-  * ``aligned`` / ``split`` / ``gather`` / ``align`` / ``multline`` / ``eqnarray``
-    / ``flalign`` (and ``*`` variants) -> ``matrix`` (MathType's TeX toggle
-    cannot parse those multi-line environments; alignment is lost but the
-    formula renders), and ``equation`` / ``displaymath`` / ``subequations``
-    wrappers are unwrapped;
+  * ``aligned`` / ``split`` / ``align`` / ``flalign`` (and ``*`` variants) ->
+    ``\\begin{array}{rcl}`` with relation operators (``=``, ``\\le``, ``\\ge``,
+    etc.) split into their own aligned column (``x & = & 1``) so operators align
+    vertically in both Word MathType 7 and offline mode; ``eqnarray`` ->
+    ``array{rcl}``, ``gather`` -> ``array{c}``, ``multline`` -> ``array{l}``;
+    ``equation`` / ``displaymath`` / ``subequations`` wrappers are unwrapped;
   * bare display environments without ``$...$``/``\\[...\\]`` delimiters are
     wrapped as ``$$...$$`` (including multi-paragraph bare environments split
     across lines, with unescaped ``%`` line comments stripped);
@@ -20,8 +21,10 @@ Operations:
   * full-width formula delimiters (``＄`` -> ``$``, ``\\［`` / ``\\］`` ->
     ``\\[`` / ``\\]``) normalized without touching Chinese prose brackets
     such as ``［1］``;
-  * ``\\text{中文}`` inside a formula -> the Chinese text is moved OUT of the
-    formula in original reading order;
+  * top-level ``\\text{中文}`` (outside braces/environments) is moved OUT of the
+    formula in original reading order, while nested CJK such as ``P_{\\text{总}}``,
+    ``\\frac{\\text{输出}}{\\text{输入}}``, or ``cases`` conditions is preserved
+    intact (counted in ``cjk_nested_preserved``) without breaking braces;
   * ``\\mid`` -> ``|`` inside formulas;
   * code-styled paragraphs (``Code``, ``SourceCode``, ``代码块``) and
     ``mc:Fallback`` duplicates are skipped untouched;
@@ -142,11 +145,197 @@ UNSUPPORTED_PATTERNS = (
 )
 
 DELIM_RE = re.compile(r"\uff04|[\\\uff3c]\uff3b|[\\\uff3c]\uff3d")
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fa5]")
 CJK_TEXT_RE = re.compile(r"\\text\{([^}]*[\u4e00-\u9fa5][^}]*)\}")
 MID_RE = re.compile(r"\\mid(?![A-Za-z])")
 ENV_RE = re.compile(r"\\begin\{([^}]+)\}")
+_BEGIN_ENV_AT_RE = re.compile(r"\\begin\{([^}]+)\}")
+_END_ENV_AT_RE = re.compile(r"\\end\{([^}]+)\}")
+_MULTILINE_BLOCK_RE = re.compile(
+    r"\\begin\{(aligned\*?|split|gather\*?|align\*?|multline\*?|eqnarray\*?|flalign\*?)\}"
+    r"(.*?)\\end\{\1\}",
+    re.S,
+)
+_RELOP_AFTER_AMP_RE = re.compile(
+    r"^\s*(=|\\le(?![A-Za-z])|\\ge(?![A-Za-z])|\\ne(?![A-Za-z])|"
+    r"\\approx(?![A-Za-z])|\\equiv(?![A-Za-z])|\\sim(?![A-Za-z])|"
+    r"\\simeq(?![A-Za-z])|\\cong(?![A-Za-z])|\\to(?![A-Za-z])|"
+    r"\\Rightarrow(?![A-Za-z])|\\Leftrightarrow(?![A-Za-z])|"
+    r"\\propto(?![A-Za-z])|\\in(?![A-Za-z])|\\subset(?![A-Za-z])|"
+    r"\\subseteq(?![A-Za-z])|<|>)(?!\s*&)"
+)
 EDGE_SPACE_LEFT_RE = re.compile(r"(?:\\qquad|\\quad|\\[,;: ]|\s)+$")
 EDGE_SPACE_RIGHT_RE = re.compile(r"^(?:\\qquad|\\quad|\\[,;: ]|\s)+")
+
+
+def _top_level_amp_positions(text: str) -> list[int]:
+    """Return indices of unescaped ``&`` at brace depth 0 and environment depth 0."""
+    positions: list[int] = []
+    brace = 0
+    env = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            mb = _BEGIN_ENV_AT_RE.match(text, i)
+            if mb:
+                env += 1
+                i = mb.end()
+                continue
+            me = _END_ENV_AT_RE.match(text, i)
+            if me:
+                env = max(0, env - 1)
+                i = me.end()
+                continue
+            i += 2
+            continue
+        if ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "&" and brace == 0 and env == 0:
+            positions.append(i)
+        i += 1
+    return positions
+
+
+def _split_top_level_rows(body: str) -> list[str]:
+    """Split an environment body on top-level ``\\\\`` row breaks."""
+    rows: list[str] = []
+    start = 0
+    brace = 0
+    env = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            if i + 1 < n and body[i + 1] == "\\" and brace == 0 and env == 0:
+                rows.append(body[start:i])
+                i += 2
+                # Skip optional [spacing] after \\
+                if i < n and body[i] == "[":
+                    end_br = body.find("]", i + 1)
+                    if end_br > i:
+                        i = end_br + 1
+                start = i
+                continue
+            mb = _BEGIN_ENV_AT_RE.match(body, i)
+            if mb:
+                env += 1
+                i = mb.end()
+                continue
+            me = _END_ENV_AT_RE.match(body, i)
+            if me:
+                env = max(0, env - 1)
+                i = me.end()
+                continue
+            i += 2
+            continue
+        if ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        i += 1
+    rows.append(body[start:])
+    return rows
+
+
+def _rewrite_align_body(body: str) -> tuple[str, str]:
+    """Rewrite aligned/align/split body into an ``array`` body + column spec.
+
+    When rows use ``&=`` / ``&\\le`` / etc., split the relation operator into
+    its own column (``x & = & 1``) with ``rcl`` alignment so operators line up
+    vertically in both MathType 7 TeXToggle and offline MathML/OMML.
+    """
+    rows = _split_top_level_rows(body)
+    has_relop = False
+    for row in rows:
+        for pos in _top_level_amp_positions(row):
+            if _RELOP_AFTER_AMP_RE.match(row[pos + 1:]):
+                has_relop = True
+                break
+        if has_relop:
+            break
+
+    new_rows: list[str] = []
+    max_cols = 1
+    for row in rows:
+        if has_relop:
+            amps = _top_level_amp_positions(row)
+            parts: list[str] = []
+            last = 0
+            for pos in amps:
+                rm = _RELOP_AFTER_AMP_RE.match(row[pos + 1:])
+                if rm:
+                    lhs = row[last:pos].rstrip()
+                    op = rm.group(1)
+                    if lhs:
+                        parts.append(lhs + " & " + op + " & ")
+                    else:
+                        parts.append("& " + op + " & ")
+                    last = pos + 1 + rm.end()
+                    while last < len(row) and row[last] == " ":
+                        last += 1
+                else:
+                    parts.append(row[last:pos + 1])
+                    last = pos + 1
+            parts.append(row[last:])
+            rewritten = "".join(parts)
+        else:
+            rewritten = row
+        cols = 1 + len(_top_level_amp_positions(rewritten))
+        max_cols = max(max_cols, cols)
+        new_rows.append(rewritten.strip())
+
+    joined = r" \\ ".join(new_rows)
+    if has_relop:
+        colspec = ("rcl" * ((max_cols + 2) // 3))[:max_cols]
+    elif max_cols == 1:
+        colspec = "l"
+    elif max_cols == 3:
+        colspec = "rcl"
+    else:
+        colspec = ("rl" * ((max_cols + 1) // 2))[:max_cols]
+    return joined, colspec
+
+
+def rewrite_multiline_envs(formula: str) -> tuple[str, dict[str, int]]:
+    """Rewrite unsupported AMS multi-line environments into aligned ``array`` blocks."""
+    counts: dict[str, int] = {}
+
+    def _repl(m):
+        env = m.group(1)
+        body = m.group(2)
+        base = env.rstrip("*")
+        b_tok = f"\\begin{{{env}}}"
+        e_tok = f"\\end{{{env}}}"
+        counts[b_tok] = counts.get(b_tok, 0) + 1
+        counts[e_tok] = counts.get(e_tok, 0) + 1
+        if base == "gather":
+            return f"\\begin{{array}}{{c}}{body.strip()}\\end{{array}}"
+        if base == "multline":
+            return f"\\begin{{array}}{{l}}{body.strip()}\\end{{array}}"
+        if base == "eqnarray":
+            return f"\\begin{{array}}{{rcl}}{body.strip()}\\end{{array}}"
+        aligned_body, colspec = _rewrite_align_body(body)
+        return f"\\begin{{array}}{{{colspec}}}{aligned_body}\\end{{array}}"
+
+    out = formula
+    for _ in range(4):
+        nxt, k = _MULTILINE_BLOCK_RE.subn(_repl, out)
+        out = nxt
+        if not k:
+            break
+    # Safety fallback for any unmatched orphan begin/end tag
+    def _orphan(om):
+        tok = om.group(0)
+        counts[tok] = counts.get(tok, 0) + 1
+        return f"\\{om.group(1)}{{matrix}}"
+
+    out = MULTILINE_ENV_RE.sub(_orphan, out)
+    return out, counts
 
 
 def _formula_parts(m):
@@ -223,13 +412,54 @@ def normalize_unicode_math(formula: str) -> tuple[str, int]:
     return "".join(chunks), total
 
 
+def _find_top_level_cjk_spans(inner: str) -> list[tuple[int, int, str]]:
+    """Find ``\\text{中文}`` spans at brace depth 0 and environment depth 0.
+
+    Nested CJK inside subscripts/fractions (``P_{\\text{总}}``,
+    ``\\frac{\\text{输出}}{\\text{输入}}``) or environments (``cases``) is
+    never returned so braces and environments cannot be broken.
+    """
+    spans: list[tuple[int, int, str]] = []
+    brace = 0
+    env = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\":
+            mb = _BEGIN_ENV_AT_RE.match(inner, i)
+            if mb:
+                env += 1
+                i = mb.end()
+                continue
+            me = _END_ENV_AT_RE.match(inner, i)
+            if me:
+                env = max(0, env - 1)
+                i = me.end()
+                continue
+            if brace == 0 and env == 0:
+                mc = CJK_TEXT_RE.match(inner, i)
+                if mc:
+                    spans.append((i, mc.end(), mc.group(1)))
+                    i = mc.end()
+                    continue
+            i += 2
+            continue
+        if ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        i += 1
+    return spans
+
+
 def split_cjk_formulas(text: str) -> tuple[str, int]:
-    """Move ``\\text{中文}`` out of formulas in original reading order.
+    """Move top-level ``\\text{中文}`` out of formulas in original reading order.
 
     Display formulas are demoted to inline so the Chinese text and the
-    remaining formula segments stay on one line.  Formulas containing CJK
-    inside environments (e.g. ``cases``) are left untouched to preserve
-    environment balance.
+    remaining formula segments stay on one line.  Nested CJK inside braces
+    (e.g. ``P_{\\text{总}}``, ``\\frac{\\text{输出}}{\\text{输入}}``) or
+    environments (e.g. ``cases``) is preserved intact.
     """
     n = 0
 
@@ -238,25 +468,33 @@ def split_cjk_formulas(text: str) -> tuple[str, int]:
         open_, inner, close, display = _formula_parts(m)
         if not CJK_TEXT_RE.search(inner):
             return m.group(0)
-        if _has_cjk_inside_env(inner):
+        spans = _find_top_level_cjk_spans(inner)
+        if not spans:
             return m.group(0)
 
-        parts = CJK_TEXT_RE.split(inner)
         tokens: list[tuple[str, str]] = []
-        last_idx = len(parts) - 1
-        for idx, part in enumerate(parts):
-            if idx % 2 == 1:
-                cjk = part.strip()
-                if cjk:
-                    tokens.append(("cjk", cjk))
-            else:
+        pos = 0
+        for idx, (s, e, cjk_raw) in enumerate(spans):
+            if s > pos:
                 frag = _trim_math_fragment(
-                    part,
+                    inner[pos:s],
                     trim_left=(idx > 0),
-                    trim_right=(idx < last_idx),
+                    trim_right=True,
                 )
                 if frag:
                     tokens.append(("math", frag))
+            cjk = cjk_raw.strip()
+            if cjk:
+                tokens.append(("cjk", cjk))
+            pos = e
+        if pos < len(inner):
+            frag = _trim_math_fragment(
+                inner[pos:],
+                trim_left=True,
+                trim_right=False,
+            )
+            if frag:
+                tokens.append(("math", frag))
 
         n += 1
         if not tokens:
@@ -423,8 +661,8 @@ def _wrap_bare_envs(p, text: str) -> int:
             continue
         inner = STRIP_CMD_RE.sub("", m.group(0))
         inner = EQUATION_WRAPPER_RE.sub("", inner)
-        body = MULTILINE_ENV_RE.sub(
-            lambda em: f"\\{em.group(1)}{{matrix}}", inner).strip()
+        body, _ = rewrite_multiline_envs(inner)
+        body = body.strip()
         if replace_para_span(p, m.start(), m.end(), f"$${body}$$"):
             n += 1
     return n
@@ -436,7 +674,7 @@ def sanitize(docx: str) -> dict:
     root = etree.fromstring(items["word/document.xml"])
 
     counts: dict[str, int] = {}
-    cjk_moved = mid_replaced = cjk_skipped_in_env = cjk_only_formula = 0
+    cjk_moved = mid_replaced = cjk_skipped_in_env = cjk_nested_preserved = cjk_only_formula = 0
     bare_env_wrapped = paren_inline_normalized = 0
     unicode_normalized = macros_normalized = code_paragraphs_skipped = 0
     unsupported: list[dict] = []
@@ -484,12 +722,9 @@ def sanitize(docx: str) -> dict:
             else:
                 updated = raw_formula
 
-            def _env_repl(em):
-                tok = em.group(0)
-                counts[tok] = counts.get(tok, 0) + 1
-                return f"\\{em.group(1)}{{matrix}}"
-
-            updated = MULTILINE_ENV_RE.sub(_env_repl, updated)
+            updated, env_counts = rewrite_multiline_envs(updated)
+            for k, v in env_counts.items():
+                counts[k] = counts.get(k, 0) + v
 
             def _strip_repl(sm):
                 tok = sm.group(0)
@@ -508,16 +743,22 @@ def sanitize(docx: str) -> dict:
             updated, n_mid = normalize_mid(updated)
             mid_replaced += n_mid
 
-            before_cjk = updated
             updated, n_cjk = split_cjk_formulas(updated)
             cjk_moved += n_cjk
-            if n_cjk == 0 and CJK_TEXT_RE.search(before_cjk):
-                cjk_skipped_in_env += 1
-            elif n_cjk > 0 and is_display and "$" not in updated and "\\[" not in updated:
+            if n_cjk > 0 and is_display and "$" not in updated and "\\[" not in updated:
                 cjk_only_formula += 1
                 warnings.append(
                     f"display formula became plain text after removing CJK (check orphan number): {updated[:60]}"
                 )
+            else:
+                # Check if nested CJK remains inside any formula segment
+                for fm in FORMULA_RE.finditer(updated):
+                    seg_inner = fm.group(1) or fm.group(2) or fm.group(3) or fm.group(4) or ""
+                    if CJK_CHAR_RE.search(seg_inner):
+                        cjk_nested_preserved += 1
+                        if _has_cjk_inside_env(seg_inner):
+                            cjk_skipped_in_env += 1
+                        break
 
             if len(unsupported) < 50:
                 for item in detect_unsupported_latex(updated):
@@ -532,6 +773,12 @@ def sanitize(docx: str) -> dict:
         warnings.append(
             f"{len(unsupported)} formula(s) use unsupported LaTeX ({', '.join(cmds)}) "
             "that MathType renders as red error text"
+        )
+
+    if cjk_nested_preserved:
+        warnings.append(
+            f"{cjk_nested_preserved} formula(s) keep nested CJK (e.g. subscript/fraction/cases); "
+            "Word mode automatically routes these through the non-mojibake path (--nested-cjk)"
         )
 
     if multiline_bare_env_merged:
@@ -552,6 +799,7 @@ def sanitize(docx: str) -> dict:
         "replacements": counts,
         "cjk_out_of_formula": cjk_moved,
         "cjk_skipped_in_env": cjk_skipped_in_env,
+        "cjk_nested_preserved": cjk_nested_preserved,
         "cjk_only_formula": cjk_only_formula,
         "multiline_bare_env_merged": multiline_bare_env_merged,
         "bare_env_wrapped": bare_env_wrapped,

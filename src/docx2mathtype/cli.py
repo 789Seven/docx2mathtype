@@ -45,6 +45,7 @@ def _run_ps_convert(
     strip_numbering: bool = False,
     chunk_size: int = 50,
     resume: bool = False,
+    skip_cjk: bool = False,
 ) -> dict:
     ps = _find_powershell()
     cmd = [
@@ -67,6 +68,8 @@ def _run_ps_convert(
         cmd.append("-StripNumbering")
     if resume:
         cmd.append("-Resume")
+    if skip_cjk:
+        cmd.append("-SkipCjk")
 
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     last_json = None
@@ -109,19 +112,32 @@ def _convert_tables_word_mode(
     table_mode: str,
     chunk_size: int,
     steps: dict,
-) -> None:
+    *,
+    skip_cjk: bool = False,
+) -> int:
+    """Convert table formulas in Word mode. Returns count of skipped CJK table formulas."""
     if table_mode == "transplant":
         tb_rep = table_transplant.transplant_table_formulas(
             out_abs,
             lambda donor_in, donor_out: _run_ps_convert(
                 donor_in, donor_out, chunk_size=chunk_size
             ),
+            skip_cjk=skip_cjk,
         )
         steps["table_transplant"] = tb_rep
         if tb_rep.get("failed", 0) > 0:
             steps["offline_tables"] = offline.offline_convert(out_abs)
+        return tb_rep.get("skipped_cjk", 0)
     else:
         steps["offline_tables"] = offline.offline_convert(out_abs)
+        return 0
+
+
+def _handle_skipped_cjk_word_mode(out_abs: str, nested_cjk: str, steps: dict) -> None:
+    if nested_cjk == "offline":
+        steps["nested_cjk_offline"] = offline.offline_convert(out_abs)
+    elif nested_cjk == "omml":
+        steps["nested_cjk_omml"] = fallback_omml.fallback(out_abs, include_tables=True)
 
 
 def run_pipeline(
@@ -136,6 +152,7 @@ def run_pipeline(
     strip_numbering: bool = False,
     tables: bool = True,
     table_mode: str = "transplant",
+    nested_cjk: str = "offline",
     keep_line_spacing: bool = False,
     fallback_on_fail: bool = False,
     chunk_size: int = 50,
@@ -160,6 +177,8 @@ def run_pipeline(
         raise ValueError("--auto-number requires --chapters")
     if table_mode not in ("transplant", "offline"):
         raise ValueError(f"Unsupported --table-mode {table_mode!r}; expected 'transplant' or 'offline'")
+    if nested_cjk not in ("offline", "omml", "mathtype"):
+        raise ValueError(f"Unsupported --nested-cjk {nested_cjk!r}; expected 'offline', 'omml', or 'mathtype'")
 
     is_offline = use_offline or (sys.platform != "win32")
     if is_offline and resume:
@@ -177,6 +196,7 @@ def run_pipeline(
 
     xml = read_docx_items(in_abs)["word/document.xml"].decode("utf-8")
     omath_body, _ = validate.count_omath_outside_fallback(xml)
+    skip_cjk_in_word = (not is_offline) and (nested_cjk != "mathtype")
 
     report: dict = {
         "input": in_abs,
@@ -185,6 +205,7 @@ def run_pipeline(
         "steps": {},
     }
 
+    skipped_cjk_count = 0
     if resume:
         report["steps"]["resume"] = {"progress_doc": progress_doc}
         ps_rep = _run_ps_convert(
@@ -194,10 +215,16 @@ def run_pipeline(
             strip_numbering=strip_numbering,
             chunk_size=chunk_size,
             resume=True,
+            skip_cjk=skip_cjk_in_word,
         )
         report["steps"]["convert"] = ps_rep
+        skipped_cjk_count += ps_rep.get("skipped_cjk", 0)
         if tables and ps_rep.get("skipped_in_table", 0) > 0:
-            _convert_tables_word_mode(out_abs, table_mode, chunk_size, report["steps"])
+            skipped_cjk_count += _convert_tables_word_mode(
+                out_abs, table_mode, chunk_size, report["steps"], skip_cjk=skip_cjk_in_word
+            )
+        if skipped_cjk_count > 0:
+            _handle_skipped_cjk_word_mode(out_abs, nested_cjk, report["steps"])
         if fallback_on_fail and ps_rep.get("failed", 0) > 0:
             report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
     else:
@@ -222,10 +249,16 @@ def run_pipeline(
                     strip_numbering=strip_numbering,
                     chunk_size=chunk_size,
                     resume=False,
+                    skip_cjk=skip_cjk_in_word,
                 )
                 report["steps"]["convert"] = ps_rep
+                skipped_cjk_count += ps_rep.get("skipped_cjk", 0)
                 if tables and ps_rep.get("skipped_in_table", 0) > 0:
-                    _convert_tables_word_mode(out_abs, table_mode, chunk_size, report["steps"])
+                    skipped_cjk_count += _convert_tables_word_mode(
+                        out_abs, table_mode, chunk_size, report["steps"], skip_cjk=skip_cjk_in_word
+                    )
+                if skipped_cjk_count > 0:
+                    _handle_skipped_cjk_word_mode(out_abs, nested_cjk, report["steps"])
                 if fallback_on_fail and ps_rep.get("failed", 0) > 0:
                     report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
         finally:
@@ -264,7 +297,8 @@ def run_pipeline(
         )
 
     if run_validate:
-        val_rep = validate.validate(out_abs, allow_omath=fallback_on_fail)
+        allow_omath_flag = fallback_on_fail or (nested_cjk == "omml" and skipped_cjk_count > 0)
+        val_rep = validate.validate(out_abs, allow_omath=allow_omath_flag)
         report["validation"] = val_rep
         report["ok"] = val_rep["ok"]
     else:
@@ -293,6 +327,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--auto-number", action="store_true", help="With --chapters, also number unnumbered display equations")
     c.add_argument("--no-tables", action="store_true", help="Skip converting table-cell formulas")
     c.add_argument("--table-mode", choices=("transplant", "offline"), default="transplant", help="Word-mode table strategy: real MathType transplant (default) or offline fallback")
+    c.add_argument("--nested-cjk", choices=("offline", "omml", "mathtype"), default="offline", help="Word-mode handling for nested CJK formulas (e.g. P_{\\text{总}}, cases): offline MathType OLE (default, zero mojibake), Word OMML, or force MathType TeXToggle")
     c.add_argument("--keep-line-spacing", action="store_true", help="Do not relax lineRule='exact' on equation paragraphs")
     c.add_argument("--fallback", action="store_true", help="Fallback failed formulas to Word OMML")
     c.add_argument("--chunk-size", type=int, default=50, help="Snapshot interval in Word mode")
@@ -349,6 +384,7 @@ def main(argv: list[str] | None = None) -> None:
                 strip_numbering=args.strip_numbering,
                 tables=not args.no_tables,
                 table_mode=args.table_mode,
+                nested_cjk=args.nested_cjk,
                 keep_line_spacing=args.keep_line_spacing,
                 fallback_on_fail=args.fallback,
                 chunk_size=args.chunk_size,

@@ -155,6 +155,27 @@ class TestFallbackOmml(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_pure_python_matrix_and_cases_emit_valid_ecma376_omml(self):
+        omml_arr = etree.fromstring(
+            latex_to_omml(r"\begin{array}{rcl} x & = & 1 \\ y+z & = & 200 \end{array}", xsl=None)
+        )
+        # ECMA-376: <m:mr> directly holds <m:e> (never <m:mc> inside <m:mr>)
+        mrs = omml_arr.findall(f".//{{{M}}}mr")
+        self.assertEqual(len(mrs), 2)
+        for mr in mrs:
+            self.assertEqual(mr.findall(f"{{{M}}}mc"), [])
+            self.assertEqual(len(mr.findall(f"{{{M}}}e")), 3)
+        jc_vals = [el.get(f"{{{M}}}val") for el in omml_arr.findall(f".//{{{M}}}mPr/{{{M}}}mcs/{{{M}}}mc/{{{M}}}mcPr/{{{M}}}mcJc")]
+        self.assertEqual(jc_vals, ["right", "center", "left"])
+
+        omml_cases = etree.fromstring(
+            latex_to_omml(r"\begin{cases} x^2, & \text{若 } x \ge 0 \\ 0, & \text{其他} \end{cases}", xsl=None)
+        )
+        beg = omml_cases.find(f".//{{{M}}}d/{{{M}}}dPr/{{{M}}}begChr")
+        self.assertIsNotNone(beg)
+        self.assertEqual(beg.get(f"{{{M}}}val"), "{")
+        self.assertIn("其他", "".join(omml_cases.itertext()))
+
 
 if __name__ == "__main__":
     unittest.main()

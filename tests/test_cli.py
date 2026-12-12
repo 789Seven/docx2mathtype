@@ -251,6 +251,53 @@ class TestCliPipeline(unittest.TestCase):
                 if os.path.exists(p):
                     os.remove(p)
 
+    def test_word_mode_nested_cjk_routes_to_offline_without_mojibake(self):
+        fd, src = tempfile.mkstemp(suffix=".docx")
+        os.close(fd)
+        fd2, dst = tempfile.mkstemp(suffix=".docx")
+        os.close(fd2)
+        cjk_doc = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<w:document xmlns:w="{W}"><w:body>'
+            r'<w:p><w:r><w:t>$P_{\text{总}} = \frac{\text{输出}}{\text{输入}}$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\begin{cases} x^2, &amp; \text{若 } x \ge 0 \\ 0, &amp; \text{其他} \end{cases}$$</w:t></w:r></w:p>'
+            '</w:body></w:document>'
+        )
+        seen_skip_cjk = []
+
+        def fake_ps(in_docx, out_docx, **kw):
+            import shutil
+
+            seen_skip_cjk.append(kw.get("skip_cjk"))
+            shutil.copy2(in_docx, out_docx)
+            return {"ok": True, "converted": 0, "failed": 0, "skipped_in_table": 0, "skipped_cjk": 2}
+
+        try:
+            with zipfile.ZipFile(src, "w") as z:
+                z.writestr(
+                    "[Content_Types].xml",
+                    '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+                )
+                z.writestr("word/document.xml", cjk_doc)
+
+            with (
+                mock.patch("docx2mathtype.cli.sys.platform", "win32"),
+                mock.patch("docx2mathtype.cli._run_ps_convert", side_effect=fake_ps),
+                mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None),
+            ):
+                rep = run_pipeline(src, dst, use_offline=False, nested_cjk="offline")
+
+            self.assertEqual(seen_skip_cjk, [True])
+            self.assertTrue(rep["ok"], rep)
+            self.assertIn("nested_cjk_offline", rep["steps"])
+            self.assertEqual(rep["validation"]["mathtype_objects"], 2)
+            self.assertEqual(rep["validation"]["word_omath"], 0)
+            self.assertEqual(rep["validation"]["suspected_mojibake_objects"], 0)
+        finally:
+            for p in (src, dst):
+                if os.path.exists(p):
+                    os.remove(p)
+
 
 if __name__ == "__main__":
     unittest.main()

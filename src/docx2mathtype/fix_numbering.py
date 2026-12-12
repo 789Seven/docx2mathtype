@@ -45,10 +45,11 @@ TAIL_EQ_NUM_RE = re.compile(rf"([(\[（]\s*{_LABEL_PAT}\s*[)\]）])\s*$")
 
 
 def para_text(p) -> str:
-    """Visible text including OMML equation text (m:t)."""
+    """Visible text including direct OMML equation text (m:t), excluding mc:Fallback."""
     parts = []
     for t in p.iter(f"{{{W}}}t", f"{{{M}}}t"):
-        parts.append(t.text or "")
+        if not in_mc_fallback(t):
+            parts.append(t.text or "")
     return "".join(parts)
 
 
