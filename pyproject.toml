@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docx2mathtype"
-version = "0.2.0"
+version = "0.3.0"
 description = "Convert equations in Word documents (OMML or LaTeX text) into real MathType objects"
 readme = "README.md"
 license = { text = "MIT" }

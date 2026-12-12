@@ -1,14 +1,18 @@
-"""Merge equation numbers that MathType moved into a separate paragraph.
+"""Merge equation numbers that MathType moved into a separate paragraph, fix tabs,
+and relax exact line spacing on equation paragraphs.
 
 When MathType converts a display equation ``$$...$$`` it may turn the equation
 into its own paragraph and push the trailing number text (``\\t(1)``) into the
-next paragraph.  This script walks the body and, for every paragraph containing
-a MathType object whose next paragraph holds only a number like ``(1)`` (with an
-optional stray dot and tab), moves that content back into the equation
-paragraph and deletes the now empty one.
+next paragraph.  This script:
+  1. merges orphan number paragraphs back into the preceding equation paragraph;
+  2. ensures display-equation paragraphs have center/right tab stops derived
+     from each section's ``<w:sectPr>``;
+  3. relaxes ``w:lineRule="exact"`` -> ``"atLeast"`` on paragraphs containing
+     equations (including style-inherited exact spacing from ``word/styles.xml``)
+     so inline and display MathType objects are not vertically clipped.
 
 Usage:
-    python fix_numbering.py document.docx [--json]
+    python -m docx2mathtype.fix_numbering document.docx [--no-tabs] [--keep-line-spacing] [--json]
 """
 
 from __future__ import annotations
@@ -19,11 +23,25 @@ import re
 
 from lxml import etree
 
-from .io_utils import M_NS, W_NS, is_in_table, read_docx_items, write_docx_atomic
+from .io_utils import (
+    M_NS,
+    W_NS,
+    collect_style_metadata,
+    effective_exact_line_spacing,
+    has_direct_omath,
+    has_mathtype_object,
+    has_non_equation_media,
+    in_mc_fallback,
+    is_in_table,
+    read_docx_items,
+    write_docx_atomic,
+)
 
 W = W_NS
 M = M_NS
-NUMBER_RE = re.compile(r"\s*[.·]?\s*\(?\d+(?:[.-]\d+)?\)?\s*")
+_LABEL_PAT = r"(?:\d+|[A-Z])(?:[.-]\d+)?"
+NUMBER_RE = re.compile(rf"\s*[.·]?\s*[(\[（]?\s*{_LABEL_PAT}\s*[)\]）]?\s*")
+TAIL_EQ_NUM_RE = re.compile(rf"([(\[（]\s*{_LABEL_PAT}\s*[)\]）])\s*$")
 
 
 def para_text(p) -> str:
@@ -35,8 +53,7 @@ def para_text(p) -> str:
 
 
 def _has_equation(p) -> bool:
-    return bool(p.findall(f".//{{{W}}}object")
-                or p.findall(f".//{{{M}}}oMath"))
+    return has_mathtype_object(p) or has_direct_omath(p)
 
 
 def _tab_stops_from_sectpr(sect) -> tuple[int, int] | None:
@@ -114,16 +131,23 @@ def _find_number_run(p, number: str):
 
 def _fix_root(root) -> dict:
     body = root.find(f"{{{W}}}body")
+    if body is None:
+        return {"merged": 0, "removed_dots": 0}
     merged = dots = 0
     children = list(body)
     i = 0
     while i < len(children) - 1:
         p = children[i]
-        if p.tag == f"{{{W}}}p" and _has_equation(p):
+        if p.tag == f"{{{W}}}p" and _has_equation(p) and not has_non_equation_media(p):
             nxt = children[i + 1]
             if nxt.tag == f"{{{W}}}p":
                 text = para_text(nxt)
-                if (not _has_equation(nxt)) and text.strip() and NUMBER_RE.fullmatch(text):
+                if (
+                    (not _has_equation(nxt))
+                    and (not has_non_equation_media(nxt))
+                    and text.strip()
+                    and NUMBER_RE.fullmatch(text)
+                ):
                     for r in list(nxt.findall(f"{{{W}}}r")):
                         run_text = "".join(
                             x.text or "" for x in r.findall(f"{{{W}}}t"))
@@ -186,17 +210,10 @@ def _drop_leading_tabs(run, keep=0):
 
 
 def collapse_duplicate_tabs(para, target) -> int:
-    """Keep a single tab before the equation number.
-
-    Merging the number paragraph can leave two consecutive tabs (one at the end
-    of the equation paragraph, one at the start of the number paragraph).  With
-    a wide equation the second tab has nowhere to jump and Word wraps the
-    number onto the next line.
-    """
+    """Keep a single tab before the equation number."""
     removed = 0
     lead = _leading_tab_count(target)
 
-    # count pure tab runs immediately before the number run
     pure = 0
     prev = target.getprevious()
     while prev is not None and _is_pure_tab_run(prev):
@@ -207,14 +224,12 @@ def collapse_duplicate_tabs(para, target) -> int:
     if total <= 1:
         return 0
 
-    # first drop tabs inside the number run (they are closest to the number)
     keep_in_run = max(0, 1 - pure)
     if lead > keep_in_run:
         before = lead
         _drop_leading_tabs(target, keep=keep_in_run)
         removed += before - keep_in_run
 
-    # then drop extra pure tab runs (leave at most one overall)
     remaining = pure + min(lead, keep_in_run)
     prev = target.getprevious()
     while prev is not None and _is_pure_tab_run(prev) and remaining > 1:
@@ -228,19 +243,20 @@ def collapse_duplicate_tabs(para, target) -> int:
 
 def _ensure_tabs_root(root) -> dict:
     body = root.find(f"{{{W}}}body")
+    if body is None:
+        return {"tabs_added": 0, "tabs_collapsed": 0}
     default_stops = page_tab_stops(root)
     tabs_added = tabs_collapsed = 0
 
     for p, (center_pos, right_pos) in _iter_paras_with_tab_stops(body, default_stops):
-        if is_in_table(p):
+        if in_mc_fallback(p) or is_in_table(p):
             continue
-        if not _has_equation(p):
+        if not _has_equation(p) or has_non_equation_media(p):
             continue
         text = para_text(p)
-        m = re.search(r"(\(\s*\d+(?:[.-]\d+)?\s*\))\s*$", text)
+        m = TAIL_EQ_NUM_RE.search(text)
         if not m:
             continue
-        # Only display-equation paragraphs (no surrounding prose before the number)
         if text[:m.start()].strip():
             continue
         number = m.group(1)
@@ -248,7 +264,6 @@ def _ensure_tabs_root(root) -> dict:
         if target is None:
             continue
 
-        # Normalize to exactly one pure tab run before the number
         tabs_collapsed += _leading_tab_count(target)
         _drop_leading_tabs(target, keep=0)
         tabs_collapsed += collapse_duplicate_tabs(p, target)
@@ -261,7 +276,6 @@ def _ensure_tabs_root(root) -> dict:
             target.addprevious(tabrun)
             tabs_added += 1
 
-        # Leading tab: put the equation on the center tab stop
         first = None
         for child in p:
             if child.tag != f"{{{W}}}pPr":
@@ -299,12 +313,46 @@ def _ensure_tabs_root(root) -> dict:
     return {"tabs_added": tabs_added, "tabs_collapsed": tabs_collapsed}
 
 
-def ensure_number_tabs(docx: str) -> dict:
-    """Give equation paragraphs a right-aligned number tab (offline outputs).
+def _fix_exact_spacing_root(root, style_meta: dict | None = None) -> int:
+    """Relax ``w:lineRule='exact'`` -> ``'atLeast'`` on paragraphs with equations."""
+    fixed = 0
+    for p in root.iter(f"{{{W}}}p"):
+        if in_mc_fallback(p):
+            continue
+        if not _has_equation(p):
+            continue
+        line_val = effective_exact_line_spacing(p, style_meta)
+        if line_val is None:
+            continue
+        ppr = p.find(f"{{{W}}}pPr")
+        if ppr is None:
+            ppr = etree.Element(f"{{{W}}}pPr")
+            p.insert(0, ppr)
+        sp = ppr.find(f"{{{W}}}spacing")
+        if sp is None:
+            sp = etree.SubElement(ppr, f"{{{W}}}spacing")
+        if not sp.get(f"{{{W}}}line"):
+            sp.set(f"{{{W}}}line", line_val)
+        sp.set(f"{{{W}}}lineRule", "atLeast")
+        fixed += 1
+    return fixed
 
-    Offline rebuilding drops the original ``w:tab``; this restores
-    ``equation <tab> (n)`` and sets center/right tab stops from section width.
-    """
+
+def fix_exact_line_spacing(docx: str) -> dict:
+    """Relax exact line spacing on equation paragraphs so formulas aren't clipped."""
+    items = read_docx_items(docx)
+    style_meta = collect_style_metadata(items)
+    root = etree.fromstring(items["word/document.xml"])
+    fixed = _fix_exact_spacing_root(root, style_meta)
+    if fixed:
+        items["word/document.xml"] = etree.tostring(
+            root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        write_docx_atomic(docx, items)
+    return {"exact_spacing_fixed": fixed}
+
+
+def ensure_number_tabs(docx: str) -> dict:
+    """Give equation paragraphs a right-aligned number tab (offline outputs)."""
     items = read_docx_items(docx)
     root = etree.fromstring(items["word/document.xml"])
     report = _ensure_tabs_root(root)
@@ -320,12 +368,17 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-tabs", action="store_true",
                     help="skip restoring the number tab")
+    ap.add_argument("--keep-line-spacing", action="store_true",
+                    help="do not relax lineRule='exact' on equation paragraphs")
     args = ap.parse_args()
     items = read_docx_items(args.docx)
+    style_meta = collect_style_metadata(items)
     root = etree.fromstring(items["word/document.xml"])
     report = _fix_root(root)
     if not args.no_tabs:
         report.update(_ensure_tabs_root(root))
+    if not args.keep_line_spacing:
+        report["exact_spacing_fixed"] = _fix_exact_spacing_root(root, style_meta)
     items["word/document.xml"] = etree.tostring(
         root, xml_declaration=True, encoding="UTF-8", standalone=True)
     write_docx_atomic(args.docx, items)

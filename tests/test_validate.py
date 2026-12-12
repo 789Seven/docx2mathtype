@@ -261,6 +261,54 @@ class TestWmfRedErrorDetection(unittest.TestCase):
         )
         self.assertEqual(text_equation_numbers(xml), ["1"])
 
+    def test_dot_and_appendix_numbers_plus_textbox_header_exact_spacing_and_code_block(self):
+        from docx2mathtype.validate import check_text_numbers, count_latex_markers
+
+        self.assertEqual(check_text_numbers(["1.1", "2.1", "2.2", "A.1", "B.1"]), [])
+        self.assertTrue(check_text_numbers(["1-1", "2.1"]))
+        self.assertTrue(check_text_numbers(["A-1", "1-1"]))
+
+        code_xml = (
+            f'<w:document xmlns:w="{W}"><w:body>'
+            '<w:p><w:pPr><w:pStyle w:val="SourceCode"/></w:pPr><w:r><w:t>$HOME $PATH</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>残留 \\(x+1\\)</w:t></w:r></w:p>'
+            '</w:body></w:document>'
+        )
+        self.assertEqual(count_latex_markers(code_xml), 1)
+
+        path = _write_wmf_docx(_build_wmf((0, 0, 0), "x"))
+        try:
+            with zipfile.ZipFile(path) as zin:
+                items = {n: zin.read(n) for n in zin.namelist()}
+            doc = items["word/document.xml"].decode("utf-8")
+            doc = doc.replace(
+                "<w:p><w:r><w:object>",
+                '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:object>',
+            )
+            doc = doc.replace(
+                "</w:body>",
+                '<w:p><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>框内 $z=1$</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r></w:p></w:body>',
+            )
+            items["word/document.xml"] = doc.encode("utf-8")
+            items["word/header1.xml"] = (
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<w:hdr xmlns:w="{W}"><w:p><w:r><w:t>页眉 \\(h=0\\)</w:t></w:r></w:p></w:hdr>'
+            ).encode("utf-8")
+            with zipfile.ZipFile(path, "w") as zout:
+                for k, v in items.items():
+                    zout.writestr(k, v)
+
+            rep = validate(path)
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(rep["exact_spacing_equations"], 1)
+            self.assertEqual(rep["textbox_equations"]["latex"], 1)
+            self.assertEqual(rep["header_footer_equations"]["headers_latex"], 1)
+            self.assertTrue(any("exact line spacing" in w for w in rep["warnings"]))
+            self.assertTrue(any("text boxes" in w for w in rep["warnings"]))
+            self.assertTrue(any("headers/footers" in w for w in rep["warnings"]))
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

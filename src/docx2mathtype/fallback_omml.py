@@ -27,13 +27,24 @@ import re
 from lxml import etree
 from latex2mathml.converter import convert as latex2mathml
 
-from .io_utils import (M_NS, W_NS, XML_SPACE, is_in_table,
-                       is_likely_currency, read_docx_items, write_docx_atomic)
+from .io_utils import (
+    FORMULA_RE,
+    M_NS,
+    W_NS,
+    XML_SPACE,
+    collect_style_metadata,
+    in_mc_fallback,
+    is_code_paragraph,
+    is_in_table,
+    is_likely_currency,
+    read_docx_items,
+    write_docx_atomic,
+)
 
 W = W_NS
 M = M_NS
 
-EQ_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|(?<!\\)\$(?!\$)([^$]+?)(?<!\\)\$", re.S)
+EQ_RE = FORMULA_RE
 
 _NARY_CHARS = {"\u2211", "\u222b", "\u220f", "\u22c2", "\u22c3"}
 _ACCENT_CHARS = {"^", "\u02c6", "\u0302", "~", "\u02dc", "\u0303", "\u00af", "\u02c9", "\u0304", "\u2192", "\u20d7", "\u02d9", "\u0307", "\u00a8", "\u0308"}
@@ -306,9 +317,10 @@ def _is_pure_text_run(el) -> bool:
 
 
 class _Builder:
-    def __init__(self, xsl=None, include_tables: bool = False):
+    def __init__(self, xsl=None, include_tables: bool = False, style_meta: dict | None = None):
         self.xsl = xsl
         self.include_tables = include_tables
+        self.style_meta = style_meta
         self.inline = 0
         self.display = 0
         self.rebuilt = 0
@@ -358,6 +370,10 @@ class _Builder:
         return nodes
 
     def build_paragraph(self, para) -> bool:
+        if in_mc_fallback(para):
+            return False
+        if is_code_paragraph(para, self.style_meta):
+            return False
         if not self.include_tables and is_in_table(para):
             return False
 
@@ -382,7 +398,7 @@ class _Builder:
         para_changed = False
         for runs in groups:
             full = "".join(self._run_text(r) for r in runs)
-            if "$" not in full and "\\[" not in full:
+            if "$" not in full and "\\[" not in full and "\\(" not in full:
                 continue
             matches = list(EQ_RE.finditer(full))
             if not matches:
@@ -396,13 +412,19 @@ class _Builder:
             for m in matches:
                 new_nodes.extend(self._text_nodes(runs, spans, pos, m.start()))
                 display = m.group(1) is not None or m.group(2) is not None
-                raw_tex = m.group(1) or m.group(2) or m.group(3) or ""
-                if not display and is_likely_currency(raw_tex):
+                is_paren_inline = m.group(3) is not None
+                raw_tex = m.group(1) or m.group(2) or m.group(3) or m.group(4) or ""
+                if not display and not is_paren_inline and is_likely_currency(raw_tex):
                     new_nodes.extend(
                         self._text_nodes(runs, spans, m.start(), m.end()))
                     pos = m.end()
                     continue
                 tex = raw_tex.strip()
+                if not tex:
+                    new_nodes.extend(
+                        self._text_nodes(runs, spans, m.start(), m.end()))
+                    pos = m.end()
+                    continue
                 try:
                     omml = latex_to_omml(tex, self.xsl)
                     eq = etree.fromstring(omml)
@@ -439,8 +461,9 @@ class _Builder:
 def fallback(docx: str, include_tables: bool = False) -> dict:
     xsl = _load_mml2omml_xsl()
     items = read_docx_items(docx)
+    style_meta = collect_style_metadata(items)
     root = etree.fromstring(items["word/document.xml"])
-    builder = _Builder(xsl, include_tables=include_tables)
+    builder = _Builder(xsl, include_tables=include_tables, style_meta=style_meta)
     for para in root.findall(f".//{{{W}}}p"):
         builder.build_paragraph(para)
     items["word/document.xml"] = etree.tostring(

@@ -12,11 +12,20 @@ import sys
 
 from lxml import etree
 
-from . import fallback_omml, omml2tex, sanitize_latex, validate
+from . import fallback_omml, omml2tex, renumber_chapters, sanitize_latex, validate
 from .io_utils import (
+    FORMULA_RE,
     M_NS,
     W_NS,
+    collect_style_metadata,
+    effective_exact_line_spacing,
+    has_direct_omath,
+    has_mathtype_object,
+    in_mc_fallback,
+    is_code_paragraph,
     is_in_table,
+    is_in_textbox,
+    is_in_toc_sdt,
     is_likely_currency,
     para_w_text,
     read_docx_items,
@@ -150,44 +159,64 @@ def inspect_docx(path: str) -> dict:
     """Read-only preflight scan of a .docx before running conversion."""
     abs_path = os.path.abspath(path)
     items = read_docx_items(abs_path)
+    style_meta = collect_style_metadata(items)
     xml = items["word/document.xml"].decode("utf-8")
     root = etree.fromstring(items["word/document.xml"])
 
     mathtype_objects = (
         xml.count('ProgID="Equation.DSMT4"') + xml.count('ProgID="Equation.DSMT6"')
     )
-    word_omath, fallback_omath = validate.count_omath_outside_fallback(xml)
+    omath_all, fallback_omath = validate.count_omath_outside_fallback(xml)
+    tb_eqs = validate.textbox_equations_report(xml, style_meta=style_meta)
+    word_omath = max(0, omath_all - tb_eqs["omath"])
     cross_refs = validate.cross_reference_report(xml)
-    notes_eqs = validate.notes_equations_report(items)
+    notes_eqs = validate.notes_equations_report(items, style_meta=style_meta)
+    hf_eqs = validate.header_footer_equations_report(items, style_meta=style_meta)
 
     body_inline = body_display = table_latex = 0
     bare_envs = multiline_bare_envs = cjk_in_formulas = 0
+    code_paragraphs_skipped = exact_spacing_risk = 0
+    chapters_detected: list[str] = []
     unsupported: list[dict] = []
 
     body = root.find(f"{{{W_NS}}}body")
     if body is not None:
         children = list(body)
+        last_num_ch = 0
+        for el in children:
+            if el.tag == f"{{{W_NS}}}p" and not in_mc_fallback(el) and not is_in_toc_sdt(el):
+                ch = renumber_chapters._extract_chapter(el, para_w_text(el), last_num_ch, style_meta)
+                if ch is not None:
+                    chapters_detected.append(ch)
+                    if ch.isdigit():
+                        last_num_ch = int(ch)
+
         i = 0
         while i < len(children):
             el = children[i]
-            if el.tag == f"{{{W_NS}}}p" and not (
-                el.findall(f".//{{{W_NS}}}object") or el.findall(f".//{{{M_NS}}}oMath")
+            if (
+                el.tag == f"{{{W_NS}}}p"
+                and not in_mc_fallback(el)
+                and not is_code_paragraph(el, style_meta)
+                and not (has_mathtype_object(el) or has_direct_omath(el))
             ):
                 txt = para_w_text(el)
-                if "$" not in txt and "\\[" not in txt:
+                if "$" not in txt and "\\[" not in txt and "\\(" not in txt:
                     om = sanitize_latex.BARE_OPEN_RE.match(txt.strip())
                     if om:
                         end_tok = f"\\end{{{om.group(1)}}}"
                         if end_tok not in txt:
                             for j in range(i + 1, min(len(children), i + 31)):
                                 pj = children[j]
-                                if pj.tag != f"{{{W_NS}}}p" or (
-                                    pj.findall(f".//{{{W_NS}}}object")
-                                    or pj.findall(f".//{{{M_NS}}}oMath")
+                                if (
+                                    pj.tag != f"{{{W_NS}}}p"
+                                    or is_code_paragraph(pj, style_meta)
+                                    or has_mathtype_object(pj)
+                                    or has_direct_omath(pj)
                                 ):
                                     break
                                 tj = para_w_text(pj)
-                                if "$" in tj or "\\[" in tj:
+                                if "$" in tj or "\\[" in tj or "\\(" in tj:
                                     break
                                 if end_tok in tj:
                                     multiline_bare_envs += 1
@@ -204,39 +233,53 @@ def inspect_docx(path: str) -> dict:
             i += 1
 
     for p in root.iter(f"{{{W_NS}}}p"):
+        if in_mc_fallback(p) or is_in_textbox(p):
+            continue
+        if is_code_paragraph(p, style_meta):
+            code_paragraphs_skipped += 1
+            continue
+
         text = para_w_text(p)
         in_tbl = is_in_table(p)
+        para_has_formula = has_mathtype_object(p) or has_direct_omath(p)
 
-        existing = [(fm.start(), fm.end()) for fm in sanitize_latex.FORMULA_RE.finditer(text)]
+        existing = [(fm.start(), fm.end()) for fm in FORMULA_RE.finditer(text)]
         if r"\begin{" in text:
             for bm in sanitize_latex.BARE_ENV_RE.finditer(text):
                 if not any(not (bm.end() <= s or bm.start() >= e) for s, e in existing):
                     bare_envs += 1
+                    para_has_formula = True
                     if len(unsupported) < 50:
                         for u in sanitize_latex.detect_unsupported_latex(bm.group(0)):
                             if len(unsupported) < 50:
                                 unsupported.append(u)
 
-        if "$" not in text and "\\[" not in text:
-            continue
-        for m in sanitize_latex.FORMULA_RE.finditer(text):
-            is_display = m.group(1) is not None or m.group(2) is not None
-            raw_inner = m.group(1) or m.group(2) or m.group(3) or ""
-            if not is_display and is_likely_currency(raw_inner):
-                continue
-            inner = raw_inner.strip()
-            if in_tbl:
-                table_latex += 1
-            elif is_display:
-                body_display += 1
-            else:
-                body_inline += 1
-            if sanitize_latex.CJK_TEXT_RE.search(inner):
-                cjk_in_formulas += 1
-            if len(unsupported) < 50:
-                for u in sanitize_latex.detect_unsupported_latex(m.group(0)):
-                    if len(unsupported) < 50:
-                        unsupported.append(u)
+        if "$" in text or "\\[" in text or "\\(" in text:
+            for m in FORMULA_RE.finditer(text):
+                is_display = m.group(1) is not None or m.group(2) is not None
+                is_paren_inline = m.group(3) is not None
+                raw_inner = m.group(1) or m.group(2) or m.group(3) or m.group(4) or ""
+                if not is_display and not is_paren_inline and is_likely_currency(raw_inner):
+                    continue
+                inner = raw_inner.strip()
+                if not inner:
+                    continue
+                para_has_formula = True
+                if in_tbl:
+                    table_latex += 1
+                elif is_display:
+                    body_display += 1
+                else:
+                    body_inline += 1
+                if sanitize_latex.CJK_TEXT_RE.search(inner):
+                    cjk_in_formulas += 1
+                if len(unsupported) < 50:
+                    for u in sanitize_latex.detect_unsupported_latex(m.group(0)):
+                        if len(unsupported) < 50:
+                            unsupported.append(u)
+
+        if para_has_formula and effective_exact_line_spacing(p, style_meta) is not None:
+            exact_spacing_risk += 1
 
     recommended_steps: list[str] = []
     if word_omath > 0:
@@ -252,7 +295,7 @@ def inspect_docx(path: str) -> dict:
         recommended_steps.append("sanitize_latex")
         recommended_steps.append("convert (word or offline)")
     if table_latex > 0:
-        recommended_steps.append("offline (table cells)")
+        recommended_steps.append("table_transplant (word) or offline (table cells)")
     recommended_steps.append("fix_numbering")
     recommended_steps.append("validate")
 
@@ -261,6 +304,21 @@ def inspect_docx(path: str) -> dict:
         cmds = sorted({u["command"] for u in unsupported})
         warnings.append(
             f"{len(unsupported)} formula(s) use unsupported LaTeX ({', '.join(cmds)})"
+        )
+    if exact_spacing_risk > 0:
+        warnings.append(
+            f"{exact_spacing_risk} formula paragraph(s) use exact line spacing "
+            "(fix_numbering will relax lineRule='exact' to 'atLeast')"
+        )
+    if tb_eqs["total"] > 0:
+        warnings.append(
+            f"{tb_eqs['total']} equation(s) found inside text boxes "
+            "(not converted automatically by Word COM)"
+        )
+    if hf_eqs["total"] > 0:
+        warnings.append(
+            f"{hf_eqs['total']} equation(s) found in headers/footers "
+            "(not converted automatically)"
         )
     if notes_eqs["total"] > 0:
         warnings.append(
@@ -290,7 +348,12 @@ def inspect_docx(path: str) -> dict:
         "multiline_bare_envs": multiline_bare_envs,
         "total_to_convert": total_to_convert,
         "cjk_in_formulas": cjk_in_formulas,
+        "exact_spacing_equations": exact_spacing_risk,
+        "code_paragraphs_skipped": code_paragraphs_skipped,
+        "chapters_detected": chapters_detected,
         "unsupported_latex": unsupported,
+        "textbox_equations": tb_eqs,
+        "header_footer_equations": hf_eqs,
         "notes_equations": notes_eqs,
         "cross_references": cross_refs,
         "recommended_steps": recommended_steps,

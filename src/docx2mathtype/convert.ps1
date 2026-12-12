@@ -115,19 +115,66 @@ function Test-LikelyCurrency([string]$tex) {
     return $false
 }
 
+function Test-IsMathTypeShape([object]$shape) {
+    try {
+        if ($shape.Type -ne 1) { return $false }  # wdInlineShapeEmbeddedOLEObject = 1
+        $progId = $shape.OLEFormat.ProgID
+        return ($null -ne $progId -and $progId -like 'Equation.DSMT*')
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-MathTypeShapeCount([object]$range) {
+    $cnt = 0
+    try {
+        foreach ($sh in $range.InlineShapes) {
+            if (Test-IsMathTypeShape $sh) { $cnt += 1 }
+        }
+    }
+    catch {}
+    return $cnt
+}
+
+$script:CodeStyleNames = @(
+    'code', 'sourcecode', 'source code', 'codeblock', 'code block',
+    'verbatim', 'htmlpreformatted', 'html preformatted', 'listing',
+    ([string]([char]0x4EE3) + [char]0x7801 + [char]0x5757),
+    ([string]([char]0x4EE3) + [char]0x7801)
+)
+
+function Test-IsCodeParagraph([object]$para) {
+    try {
+        $st = $para.Style
+        if ($null -eq $st) { return $false }
+        $name = ([string]$st.NameLocal).Trim().ToLowerInvariant()
+        return ($script:CodeStyleNames -contains $name)
+    }
+    catch {
+        return $false
+    }
+}
+
 function Strip-TrailingNumberAndCheckDisplay([object]$para) {
+    $mtCount = Get-MathTypeShapeCount $para.Range
+    $totalShapes = 0
+    try { $totalShapes = $para.Range.InlineShapes.Count } catch {}
     $raw = $para.Range.Text
-    $m = [regex]::Match($raw, '\s*\(\s*\d+([.-]\d+)?\s*\)\s*$')
+    $m = [regex]::Match($raw, '\s*[(\[\uFF08]\s*(?:\d+|[A-Z])(?:[.-]\d+)?\s*[)\]\uFF09]\s*$')
     $withoutNum = if ($m.Success) { $raw.Substring(0, $m.Index) } else { $raw }
     $plain = $withoutNum -replace "`t", "" -replace "`r", "" -replace [char]1, "" -replace [char]2, ""
     return [ordered]@{
-        is_display_only = ($plain.Trim() -eq "")
+        is_display_only = ($mtCount -ge 1 -and $totalShapes -eq $mtCount -and $plain.Trim() -eq "")
         match           = $m
     }
 }
 
 function Convert-Paragraph([int]$pi) {
     $para = $doc.Paragraphs.Item($pi)
+    if (Test-IsCodeParagraph $para) {
+        return
+    }
     if (-not $IncludeTables -and $para.Range.Tables.Count -gt 0) {
         $script:nSkipTable += 1
         return
@@ -165,6 +212,59 @@ function Convert-Paragraph([int]$pi) {
         $searchFrom = $pStart
         $guardB += 1
         if ($guardB -gt 200) { break }
+    }
+
+    # inline formulas written as \( ... \)
+    $pStart = $para.Range.Start
+    $pEnd = $para.Range.End
+    $searchFrom = $pStart
+    $guardP = 0
+    while ($true) {
+        $q1 = Find-TextIn '\(' $searchFrom $pEnd
+        if ($q1 -lt 0) { break }
+        $q2 = Find-TextIn '\)' ($q1 + 2) $pEnd
+        if ($q2 -lt 0) { break }
+        $texP = $doc.Range($q1 + 2, $q2).Text.Trim()
+        if ([string]::IsNullOrEmpty($texP)) {
+            $searchFrom = $q2 + 2
+            continue
+        }
+        $lenP = ($q2 + 2) - $q1
+        $replP = '$' + $texP + '$'
+        $rngP = $doc.Range($q1, $q1 + $lenP)
+        $beforeP = $doc.InlineShapes.Count
+        $rngP.Text = $replP
+        $rngP.SetRange($q1, $q1 + $replP.Length)
+        $rngP.Select()
+        try { $null = $word.Run('MTCommand_TeXToggle') } catch {}
+        if ($doc.InlineShapes.Count -eq ($beforeP + 1)) {
+            $script:nConv += 1
+        }
+        else {
+            $replP2 = '\[' + $texP + '\]'
+            $rngP2 = $doc.Range($q1, $q1 + $replP.Length)
+            $rngP2.Text = $replP2
+            $rngP2.SetRange($q1, $q1 + $replP2.Length)
+            $rngP2.Select()
+            try { $null = $word.Run('MTCommand_TeXToggle') } catch {}
+            if ($doc.InlineShapes.Count -eq ($beforeP + 1)) {
+                $script:nConv += 1
+            }
+            else {
+                $script:nFail += 1
+                $errors.Add("object count mismatch (inline \\(...\\))")
+                $searchFrom = $q1 + 2
+                $guardP += 1
+                if ($guardP -gt 200) { break }
+                continue
+            }
+        }
+        $para = $doc.Paragraphs.Item($pi)
+        $pStart = $para.Range.Start
+        $pEnd = $para.Range.End
+        $searchFrom = $pStart
+        $guardP += 1
+        if ($guardP -gt 200) { break }
     }
 
     $pStart = $para.Range.Start
@@ -312,7 +412,7 @@ try {
             $para = $doc.Paragraphs.Item($pi)
             $prev = $doc.Paragraphs.Item($pi - 1)
             $t = $para.Range.Text.Trim()
-            if ($prev.Range.InlineShapes.Count -ge 1 -and $t -match '^[.·]?\s*\(?\d+([.-]\d+)?\)?$') {
+            if ((Get-MathTypeShapeCount $prev.Range) -ge 1 -and $t -match '^[.\u00B7]?\s*[(\[\uFF08]?\s*(?:\d+|[A-Z])(?:[.-]\d+)?\s*[)\]\uFF09]?$') {
                 $para.Range.Delete() | Out-Null
                 $nStrip += 1
             }
@@ -320,7 +420,7 @@ try {
         # 2b) drop trailing text numbers inside display-equation paragraphs
         for ($pi = $doc.Paragraphs.Count; $pi -ge 1; $pi--) {
             $para = $doc.Paragraphs.Item($pi)
-            if ($para.Range.InlineShapes.Count -lt 1) { continue }
+            if ((Get-MathTypeShapeCount $para.Range) -lt 1) { continue }
             $info = Strip-TrailingNumberAndCheckDisplay $para
             if (-not $info.is_display_only) { continue }
             $m = $info.match
@@ -341,16 +441,16 @@ try {
             $para = $doc.Paragraphs.Item($pi)
             $prev = $doc.Paragraphs.Item($pi - 1)
             $t = $para.Range.Text.Trim()
-            if ($prev.Range.InlineShapes.Count -ge 1 -and $t -match '^[.·]?\s*\(?\d+([.-]\d+)?\)?$') {
+            if ((Get-MathTypeShapeCount $prev.Range) -ge 1 -and $t -match '^[.\u00B7]?\s*[(\[\uFF08]?\s*(?:\d+|[A-Z])(?:[.-]\d+)?\s*[)\]\uFF09]?$') {
                 $para.Range.Delete() | Out-Null
             }
         }
         # 2b) add a fresh MathType number field to display-equation paragraphs
         for ($pi = $doc.Paragraphs.Count; $pi -ge 1; $pi--) {
             $para = $doc.Paragraphs.Item($pi)
-            if ($para.Range.InlineShapes.Count -lt 1) { continue }
+            if ((Get-MathTypeShapeCount $para.Range) -lt 1) { continue }
             $info = Strip-TrailingNumberAndCheckDisplay $para
-            if (-not $info.is_display_only) { continue }   # inline equations keep no number
+            if (-not $info.is_display_only) { continue }   # inline equations & images keep no number
             $m = $info.match
             if ($m.Success) {
                 $s = $para.Range.Start + $m.Index

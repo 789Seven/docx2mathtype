@@ -119,6 +119,73 @@ class TestRenumberChapters(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_toc_and_prose_ignored_plus_appendix_dot_autonumber_and_range_refs(self):
+        styles = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="{W}">
+  <w:style w:type="paragraph" w:styleId="ChapTitle">
+    <w:name w:val="Chapter Title"/>
+    <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="TOC1">
+    <w:name w:val="toc 1"/>
+  </w:style>
+</w:styles>"""
+        body = (
+            # TOC inside sdt and TOC1 style must not advance chapter counter
+            '<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr>'
+            '<w:sdtContent><w:p><w:r><w:t>第5章 结论</w:t></w:r></w:p></w:sdtContent></w:sdt>'
+            '<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:r><w:t>第6章 展望\t12</w:t></w:r></w:p>'
+            # Custom outlineLvl=0 heading
+            '<w:p><w:pPr><w:pStyle w:val="ChapTitle"/></w:pPr><w:r><w:t>第1章 引言</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>第5章将详细讨论系统稳定性。</w:t></w:r></w:p>'
+            + _eq(1)
+            + f'<w:p>{_obj()}</w:p>'  # unnumbered display equation -> auto-numbered
+            + '<w:p><w:r><w:drawing/></w:r></w:p>'  # embedded image -> must NOT be numbered
+            + _heading("附录 A 补充推导")
+            + _eq(2)
+            + '<w:p><w:r><w:t>由方程 (1)-(2) 和 Eqs. (1) and (2) 可知。</w:t></w:r></w:p>'
+            + '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>表内引用式 (1)~(2)</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        )
+        fd, path = tempfile.mkstemp(suffix=".docx")
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr(
+                    "[Content_Types].xml",
+                    '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+                )
+                z.writestr("word/styles.xml", styles)
+                z.writestr("word/document.xml", DOC.format(w=W, m=M, body=body))
+
+            rep = renumber(path, style="dot", auto_number=True)
+            self.assertEqual(rep["numbers"], ["1.1", "1.2", "A.1"])
+            self.assertEqual(rep["auto_numbered"], 1)
+            self.assertEqual(rep["chapters"], {"1": 2, "A": 1})
+            self.assertEqual(rep["references_updated"], 6)
+            texts = _texts(path)
+            self.assertIn("由方程 (1.1)-(A.1) 和 Eqs. (1.1) and (A.1) 可知。", texts)
+            self.assertIn("表内引用式 (1.1)~(A.1)", texts)
+        finally:
+            os.remove(path)
+
+    def test_idempotent_incremental_renumber_swaps_references_cleanly(self):
+        body = (
+            _heading("第2章 系统建模")
+            + _eq("2-1")
+            + _eq(99)  # newly inserted equation in Ch 2
+            + _eq("2-2")
+            + '<w:p><w:r><w:t>见式 (2-1)、(2-2) 以及新增式 (99)。</w:t></w:r></w:p>'
+        )
+        path = _write(body)
+        try:
+            rep = renumber(path, style="dash")
+            self.assertEqual(rep["numbers"], ["2-1", "2-2", "2-3"])
+            self.assertEqual(rep["references_updated"], 2)  # 2-2->2-3 and 99->2-2 (2-1 unchanged)
+            texts = _texts(path)
+            self.assertIn("见式 (2-1)、(2-3) 以及新增式 (2-2)。", texts)
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

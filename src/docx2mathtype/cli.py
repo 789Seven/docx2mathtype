@@ -19,6 +19,7 @@ from . import (
     postprocess,
     renumber_chapters,
     sanitize_latex,
+    table_transplant,
     validate,
 )
 from .io_utils import read_docx_items, write_docx_atomic
@@ -103,15 +104,39 @@ def _run_ps_export_pdf(input_docx: str, output_pdf: str) -> str:
     return os.path.abspath(output_pdf)
 
 
+def _convert_tables_word_mode(
+    out_abs: str,
+    table_mode: str,
+    chunk_size: int,
+    steps: dict,
+) -> None:
+    if table_mode == "transplant":
+        tb_rep = table_transplant.transplant_table_formulas(
+            out_abs,
+            lambda donor_in, donor_out: _run_ps_convert(
+                donor_in, donor_out, chunk_size=chunk_size
+            ),
+        )
+        steps["table_transplant"] = tb_rep
+        if tb_rep.get("failed", 0) > 0:
+            steps["offline_tables"] = offline.offline_convert(out_abs)
+    else:
+        steps["offline_tables"] = offline.offline_convert(out_abs)
+
+
 def run_pipeline(
     input_docx: str,
     output_docx: str,
     *,
     use_offline: bool = False,
     chapters: bool = False,
+    number_style: str = "dash",
+    auto_number: bool = False,
     renumber_chapter: int = 0,
     strip_numbering: bool = False,
     tables: bool = True,
+    table_mode: str = "transplant",
+    keep_line_spacing: bool = False,
     fallback_on_fail: bool = False,
     chunk_size: int = 50,
     resume: bool = False,
@@ -129,6 +154,12 @@ def run_pipeline(
         raise ValueError(
             "--chapters, --renumber-chapter, and --strip-numbering are mutually exclusive"
         )
+    if number_style not in ("dash", "dot"):
+        raise ValueError(f"Unsupported --number-style {number_style!r}; expected 'dash' or 'dot'")
+    if auto_number and not chapters:
+        raise ValueError("--auto-number requires --chapters")
+    if table_mode not in ("transplant", "offline"):
+        raise ValueError(f"Unsupported --table-mode {table_mode!r}; expected 'transplant' or 'offline'")
 
     is_offline = use_offline or (sys.platform != "win32")
     if is_offline and resume:
@@ -166,7 +197,7 @@ def run_pipeline(
         )
         report["steps"]["convert"] = ps_rep
         if tables and ps_rep.get("skipped_in_table", 0) > 0:
-            report["steps"]["offline_tables"] = offline.offline_convert(out_abs)
+            _convert_tables_word_mode(out_abs, table_mode, chunk_size, report["steps"])
         if fallback_on_fail and ps_rep.get("failed", 0) > 0:
             report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
     else:
@@ -194,7 +225,7 @@ def run_pipeline(
                 )
                 report["steps"]["convert"] = ps_rep
                 if tables and ps_rep.get("skipped_in_table", 0) > 0:
-                    report["steps"]["offline_tables"] = offline.offline_convert(out_abs)
+                    _convert_tables_word_mode(out_abs, table_mode, chunk_size, report["steps"])
                 if fallback_on_fail and ps_rep.get("failed", 0) > 0:
                     report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
         finally:
@@ -215,14 +246,22 @@ def run_pipeline(
             "tab_fixed_paragraphs": n_fix,
             "tabs_removed": n_tabs,
         }
+        if not keep_line_spacing:
+            report["steps"]["line_spacing"] = fix_numbering.fix_exact_line_spacing(out_abs)
     elif not strip_numbering and renumber_chapter == 0:
         fix_rep = fix_numbering.fix(out_abs)
         tab_rep = fix_numbering.ensure_number_tabs(out_abs)
         fix_rep.update(tab_rep)
+        if not keep_line_spacing:
+            fix_rep.update(fix_numbering.fix_exact_line_spacing(out_abs))
         report["steps"]["fix_numbering"] = fix_rep
+    elif not keep_line_spacing:
+        report["steps"]["line_spacing"] = fix_numbering.fix_exact_line_spacing(out_abs)
 
     if chapters:
-        report["steps"]["renumber_chapters"] = renumber_chapters.renumber(out_abs)
+        report["steps"]["renumber_chapters"] = renumber_chapters.renumber(
+            out_abs, style=number_style, auto_number=auto_number
+        )
 
     if run_validate:
         val_rep = validate.validate(out_abs, allow_omath=fallback_on_fail)
@@ -247,10 +286,14 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--dry-run", action="store_true", help="Read-only preflight scan without converting")
     c.add_argument("--offline", action="store_true", help="Force pure-Python offline path")
     num_group = c.add_mutually_exclusive_group()
-    num_group.add_argument("--chapters", action="store_true", help="Auto-renumber equations by chapter (2-1)")
+    num_group.add_argument("--chapters", action="store_true", help="Auto-renumber equations by chapter (2-1 / 2.1 / A-1)")
     num_group.add_argument("--renumber-chapter", type=int, default=0, help="Single-chapter renumber N (N-1, ...)")
     num_group.add_argument("--strip-numbering", action="store_true", help="Strip display equation numbers")
-    c.add_argument("--no-tables", action="store_true", help="Skip offline pass for table-cell formulas")
+    c.add_argument("--number-style", choices=("dash", "dot"), default="dash", help="Chapter separator: dash (2-1) or dot (2.1)")
+    c.add_argument("--auto-number", action="store_true", help="With --chapters, also number unnumbered display equations")
+    c.add_argument("--no-tables", action="store_true", help="Skip converting table-cell formulas")
+    c.add_argument("--table-mode", choices=("transplant", "offline"), default="transplant", help="Word-mode table strategy: real MathType transplant (default) or offline fallback")
+    c.add_argument("--keep-line-spacing", action="store_true", help="Do not relax lineRule='exact' on equation paragraphs")
     c.add_argument("--fallback", action="store_true", help="Fallback failed formulas to Word OMML")
     c.add_argument("--chunk-size", type=int, default=50, help="Snapshot interval in Word mode")
     c.add_argument("--resume", action="store_true", help="Resume an interrupted Word conversion")
@@ -267,7 +310,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ("sanitize", "Sanitize LaTeX text inside a .docx"),
         ("offline", "Run pure-Python offline conversion"),
         ("fallback", "Convert leftover LaTeX text to OMML"),
-        ("fix-numbering", "Merge split equation numbers and fix tabs"),
+        ("fix-numbering", "Merge split equation numbers, fix tabs, and relax exact spacing"),
         ("renumber-chapters", "Renumber equations by chapter and update references"),
         ("postprocess", "Post-process single-chapter MathType number fields"),
         ("validate", "Validate MathType objects, OMML/LaTeX residue, and numbering"),
@@ -300,9 +343,13 @@ def main(argv: list[str] | None = None) -> None:
                 args.output,
                 use_offline=args.offline,
                 chapters=args.chapters,
+                number_style=args.number_style,
+                auto_number=args.auto_number,
                 renumber_chapter=args.renumber_chapter,
                 strip_numbering=args.strip_numbering,
                 tables=not args.no_tables,
+                table_mode=args.table_mode,
+                keep_line_spacing=args.keep_line_spacing,
                 fallback_on_fail=args.fallback,
                 chunk_size=args.chunk_size,
                 resume=args.resume,

@@ -202,7 +202,7 @@ class TestSanitizeDocx(unittest.TestCase):
     def test_multiline_bare_env_restores_missing_line_breaks(self):
         body = (
             r'<w:p><w:r><w:t>\begin{align}</w:t></w:r></w:p>'
-            r'<w:p><w:r><w:t>x &amp;= 1</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>x &amp;= 1 % first eq</w:t></w:r></w:p>'
             r'<w:p><w:r><w:t>y &amp;= 2</w:t></w:r></w:p>'
             r'<w:p><w:r><w:t>\end{align}</w:t></w:r></w:p>'
         )
@@ -212,6 +212,30 @@ class TestSanitizeDocx(unittest.TestCase):
             texts = _para_texts(path)
             self.assertEqual(rep["multiline_bare_env_merged"], 1)
             self.assertIn(r"x &= 1 \\ y &= 2", texts[0])
+            self.assertNotIn("first eq", texts[0])
+        finally:
+            os.remove(path)
+
+    def test_paren_inline_unicode_macros_and_code_block_protection(self):
+        body = (
+            r'<w:p><w:r><w:t>行内 \( x + 1 \) 与温度 $T ≤ 85℃$、$αx + β = 30°$、$\bm{v} = \operatorname*{arg\,max} f$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>\begin{subequations}\begin{flalign}a &amp;= b\end{flalign}\end{subequations}</w:t></w:r></w:p>'
+            r'<w:p><w:pPr><w:pStyle w:val="SourceCode"/></w:pPr><w:r><w:t>echo $HOME and $PATH</w:t></w:r></w:p>'
+        )
+        path = _write_docx(body)
+        try:
+            rep = sanitize(path)
+            texts = _para_texts(path)
+            self.assertEqual(rep["paren_inline_normalized"], 1)
+            self.assertGreaterEqual(rep["unicode_normalized"], 5)
+            self.assertEqual(rep["macros_normalized"], 2)
+            self.assertEqual(rep["code_paragraphs_skipped"], 1)
+            self.assertIn("$x + 1$", texts[0])
+            self.assertIn(r"$T \le 85^{\circ}\mathrm{C}$", texts[0])
+            self.assertIn(r"$\alpha x + \beta = 30^{\circ}$", texts[0])
+            self.assertIn(r"$\mathbf{v} = \mathrm{arg\,max} f$", texts[0])
+            self.assertEqual(texts[1], r"$$\begin{matrix}a &= b\end{matrix}$$")
+            self.assertEqual(texts[2], "echo $HOME and $PATH")
         finally:
             os.remove(path)
 

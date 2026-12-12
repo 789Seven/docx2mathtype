@@ -3,12 +3,17 @@
 Checks:
   * MathType objects exist (``<w:object`` with ``Equation.DSMT4``);
   * no Word built-in equations remain (``m:oMath`` == 0), unless allowed;
-  * no LaTeX text markers remain (``$...$`` / ``\\[...\\]``) in text nodes;
-  * no MathType WMF/EMF previews contain red error text (false positives);
-  * number fields are consecutive when numbering was rebuilt.
+  * no LaTeX text markers remain (``$...$`` / ``$$...$$`` / ``\\[...\\]`` / ``\\(...\\)``)
+    in body/table text nodes (code blocks and ``mc:Fallback`` are excluded);
+  * no MathType WMF/EMF/PNG previews contain red error text (false positives);
+  * equation numbering is consecutive (supports continuous ``(1)``, dash ``(2-1)``,
+    dot ``(2.1)``, and appendix ``(A-1)`` / ``(A.1)`` styles);
+  * non-fatal warnings for exact line spacing clipping risk, cross-reference
+    breaks, and unconverted equations in text boxes, headers/footers, or
+    footnotes/endnotes.
 
 Usage:
-    python validate.py out.docx [--allow-omath] [--json]
+    python -m docx2mathtype.validate out.docx [--allow-omath] [--json]
 """
 
 from __future__ import annotations
@@ -22,13 +27,27 @@ import zlib
 
 from lxml import etree
 
-from .io_utils import W_NS, is_in_table, is_likely_currency, read_docx_items
-
-MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
-O_NS = "urn:schemas-microsoft-com:office:office"
-V_NS = "urn:schemas-microsoft-com:vml"
-R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+from .io_utils import (
+    MC_NS,
+    O_NS,
+    R_NS,
+    REL_NS,
+    V_NS,
+    W_NS,
+    collect_style_metadata,
+    effective_exact_line_spacing,
+    has_direct_omath,
+    has_mathtype_object,
+    has_non_equation_media,
+    in_mc_fallback,
+    is_code_paragraph,
+    is_in_table,
+    is_in_textbox,
+    is_likely_currency,
+    local_name,
+    para_w_text,
+    read_docx_items,
+)
 
 
 def read_xml(docx: str) -> str:
@@ -46,13 +65,23 @@ _FALLBACK_RE = re.compile(
 _OMATH_RE = re.compile(r"<(?:[A-Za-z_][\w.-]*:)?oMath(?=[ >/])")
 
 
-def paragraph_texts(xml: str) -> list[str]:
-    """Concatenate <w:t> text per paragraph, excluding Fallback subtrees."""
-    cleaned = _FALLBACK_RE.sub("", xml)
-    root = etree.fromstring(cleaned.encode("utf-8"))
+def paragraph_texts(
+    xml: str,
+    style_meta: dict | None = None,
+    *,
+    include_textboxes: bool = False,
+) -> list[str]:
+    """Concatenate direct ``<w:t>`` text per paragraph, excluding Fallback and code blocks."""
+    root = etree.fromstring(xml.encode("utf-8"))
     out: list[str] = []
     for p in root.iter(f"{{{W_NS}}}p"):
-        txt = "".join(t.text or "" for t in p.iter(f"{{{W_NS}}}t"))
+        if in_mc_fallback(p):
+            continue
+        if not include_textboxes and is_in_textbox(p):
+            continue
+        if is_code_paragraph(p, style_meta):
+            continue
+        txt = para_w_text(p)
         if txt:
             out.append(txt)
     return out
@@ -60,20 +89,35 @@ def paragraph_texts(xml: str) -> list[str]:
 
 _DISPLAY_DOLLAR_RE = re.compile(r"\$\$[^$]+\$\$", re.S)
 _DISPLAY_BRACKET_RE = re.compile(r"\\\[.+?\\\]", re.S)
+_INLINE_PAREN_RE = re.compile(r"\\\(.+?\\\)", re.S)
 _INLINE_DOLLAR_RE = re.compile(r"(?<!\\)\$(?!\$)[^$]+?(?<!\\)\$", re.S)
 
 
-def count_latex_markers(xml: str) -> int:
+def _count_latex_in_text(text: str) -> int:
     n = 0
-    for text in paragraph_texts(xml):
-        dd = _DISPLAY_DOLLAR_RE.findall(text)
-        n += len(dd)
-        text_no_dd = _DISPLAY_DOLLAR_RE.sub("", text)
-        n += len(_DISPLAY_BRACKET_RE.findall(text_no_dd))
-        for m in _INLINE_DOLLAR_RE.finditer(text_no_dd):
-            inner = m.group(0)[1:-1]
-            if not is_likely_currency(inner):
-                n += 1
+    dd = _DISPLAY_DOLLAR_RE.findall(text)
+    n += len(dd)
+    rest = _DISPLAY_DOLLAR_RE.sub("", text)
+    n += len(_DISPLAY_BRACKET_RE.findall(rest))
+    rest = _DISPLAY_BRACKET_RE.sub("", rest)
+    n += len(_INLINE_PAREN_RE.findall(rest))
+    rest = _INLINE_PAREN_RE.sub("", rest)
+    for m in _INLINE_DOLLAR_RE.finditer(rest):
+        inner = m.group(0)[1:-1]
+        if not is_likely_currency(inner):
+            n += 1
+    return n
+
+
+def count_latex_markers(
+    xml: str,
+    style_meta: dict | None = None,
+    *,
+    include_textboxes: bool = False,
+) -> int:
+    n = 0
+    for text in paragraph_texts(xml, style_meta=style_meta, include_textboxes=include_textboxes):
+        n += _count_latex_in_text(text)
     return n
 
 
@@ -81,10 +125,15 @@ LATEX_RESIDUE_RE = re.compile(
     r"\\(begin|end|frac|sum|int|left|right|mathbf|mathcal|text)\b")
 
 
-def count_latex_residue(xml: str) -> int:
+def count_latex_residue(
+    xml: str,
+    style_meta: dict | None = None,
+    *,
+    include_textboxes: bool = False,
+) -> int:
     """LaTeX commands left in visible text (failed MathType conversion)."""
     n = 0
-    for text in paragraph_texts(xml):
+    for text in paragraph_texts(xml, style_meta=style_meta, include_textboxes=include_textboxes):
         n += len(LATEX_RESIDUE_RE.findall(text))
     return n
 
@@ -99,69 +148,85 @@ def number_values(xml: str) -> list[int]:
     return values
 
 
+_TEXT_NUM_RE = re.compile(r"[(\[（]\s*((?:\d+|[A-Z])(?:[.-]\d+)?)\s*[)\]）]\s*$")
+
+
 def text_equation_numbers(xml: str) -> list[str]:
     """Numbers written as plain text at the end of display-equation paragraphs.
 
-    Supports both continuous (``1``) and chapter-based (``2-1``) labels, and
-    ignores table cells or inline-equation prose paragraphs ending in ``(1)``.
+    Supports continuous (``1``), chapter dash (``2-1``), chapter dot (``2.1``),
+    and appendix (``A-1`` / ``A.1``) labels, and ignores table cells, text
+    boxes, images, or inline-equation prose paragraphs ending in ``(1)``.
     """
     root = etree.fromstring(xml.encode("utf-8"))
     nums = []
-    for p in root.iter("{%s}p" % W_NS):
-        if is_in_table(p):
+    for p in root.iter(f"{{{W_NS}}}p"):
+        if in_mc_fallback(p) or is_in_table(p) or is_in_textbox(p):
             continue
-        if not p.findall(".//{%s}object" % W_NS):
+        if not has_mathtype_object(p) or has_non_equation_media(p):
             continue
-        text = "".join(t.text or "" for t in p.iter("{%s}t" % W_NS)).strip()
-        m = re.search(r"\((\d+(?:-\d+)?)\)\s*$", text)
+        text = para_w_text(p).strip()
+        m = _TEXT_NUM_RE.search(text)
         if m and not text[:m.start()].strip():
             nums.append(m.group(1))
     return nums
+
+
+def _chapter_order_key(ch: str) -> tuple[int, int, str]:
+    if ch.isdigit():
+        return (0, int(ch), "")
+    return (1, 0, ch)
 
 
 def check_text_numbers(nums: list[str]) -> list[str]:
     """Return error messages for non-sequential text equation numbers."""
     if not nums:
         return []
-    if all("-" not in n for n in nums):
+    has_dash = [("-" in n) for n in nums]
+    has_dot = [("." in n) for n in nums]
+
+    if not any(has_dash) and not any(has_dot):
         expected = [str(i) for i in range(1, len(nums) + 1)]
         if nums != expected:
             return [f"equation numbers not sequential: {nums}"]
         return []
-    if all("-" in n for n in nums):
-        chapters = {}
-        order = []
-        for n in nums:
-            ch, seq = n.split("-")
-            if ch not in chapters:
-                chapters[ch] = []
-                order.append(ch)
-            chapters[ch].append(int(seq))
-        errors = []
-        prev = -1
-        for ch in order:
-            if int(ch) <= prev:
-                errors.append(f"chapter numbers not ascending: {order}")
-                break
-            prev = int(ch)
-            want = list(range(1, len(chapters[ch]) + 1))
-            if chapters[ch] != want:
-                errors.append(
-                    f"chapter {ch} equation numbers not sequential: "
-                    f"{chapters[ch]}")
-        return errors
-    return ["mixed continuous and chapter-based equation numbers"]
+
+    if all(has_dash) and not any(has_dot):
+        sep = "-"
+    elif all(has_dot) and not any(has_dash):
+        sep = "."
+    elif any(has_dash) and any(has_dot):
+        return ["mixed dash and dot chapter-based equation numbers"]
+    else:
+        return ["mixed continuous and chapter-based equation numbers"]
+
+    chapters: dict[str, list[int]] = {}
+    order: list[str] = []
+    for n in nums:
+        ch, seq_str = n.split(sep, 1)
+        if ch not in chapters:
+            chapters[ch] = []
+            order.append(ch)
+        chapters[ch].append(int(seq_str))
+
+    errors = []
+    prev_key = None
+    for ch in order:
+        key = _chapter_order_key(ch)
+        if prev_key is not None and key <= prev_key:
+            errors.append(f"chapter numbers not ascending: {order}")
+            break
+        prev_key = key
+        want = list(range(1, len(chapters[ch]) + 1))
+        if chapters[ch] != want:
+            errors.append(
+                f"chapter {ch} equation numbers not sequential: {chapters[ch]}"
+            )
+    return errors
 
 
 def cross_reference_report(xml: str) -> dict:
-    """Count Word REF fields and MathType reference fields.
-
-    Word REF fields (simple or complex) point at bookmarks.  MathType equation
-    references use ``MTReference`` + ``GOTOBUTTON`` and a nested ``REF`` to a
-    ``ZEqnNum...`` bookmark.  Broken targets are reported as warnings: the
-    converter does not rewrite field code, so stale fields need manual
-    inspection after a renumbering.
-    """
+    """Count Word REF fields and MathType reference fields."""
     bookmarks = set(re.findall(r'<w:bookmarkStart[^>]*w:name="([^"]+)"', xml))
     instrs = re.findall(r'<w:fldSimple[^>]*w:instr="([^"]*)"', xml)
     instrs += re.findall(r"<w:instrText[^>]*>([^<]*)</w:instrText>", xml)
@@ -249,8 +314,6 @@ def inspect_emf_red_text(data: bytes) -> list[str]:
             is_red = _is_red_rgb(r, g, b)
         elif is_red and rec_type in (83, 84):  # EMR_EXTTEXTOUTA / W
             decoded = ""
-            # EMR_EXTTEXTOUT*: header(8) + rclBounds(16) + iGraphicsMode(4) + exScale(4) + eyScale(4) = 36
-            # EMRTEXT starts at +36: ptlReference(8) + nChars(4) at +44 + offString(4) at +48
             if pos + 52 <= pos + rec_size:
                 n_chars, off_str = struct.unpack_from("<II", data, pos + 44)
                 char_width = 2 if rec_type == 84 else 1
@@ -277,11 +340,7 @@ def _paeth(a: int, b: int, c: int) -> int:
 
 
 def inspect_png_red(data: bytes) -> bool | None:
-    """Detect red pixels in standard 8-bit RGB/RGBA PNG previews.
-
-    Returns True/False when the image was decoded, or None when the PNG format
-    is outside the supported subset (palette/16-bit/interlaced).
-    """
+    """Detect red pixels in standard 8-bit RGB/RGBA PNG previews."""
     if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return None
     pos = 8
@@ -387,6 +446,8 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
     missing_previews = 0
     unsupported_previews = 0
     for obj in doc_root.iter(f"{{{W_NS}}}object"):
+        if in_mc_fallback(obj):
+            continue
         ole = obj.find(f".//{{{O_NS}}}OLEObject")
         if ole is None:
             continue
@@ -434,7 +495,7 @@ def red_error_objects_report(items: dict[str, bytes]) -> dict:
     }
 
 
-def notes_equations_report(items: dict[str, bytes]) -> dict:
+def notes_equations_report(items: dict[str, bytes], style_meta: dict | None = None) -> dict:
     """Count remaining OMML / LaTeX formulas in footnotes.xml and endnotes.xml."""
     counts = {
         "footnotes_omath": 0,
@@ -448,36 +509,112 @@ def notes_equations_report(items: dict[str, bytes]) -> dict:
             continue
         xml = raw.decode("utf-8", errors="replace")
         omath, _ = count_omath_outside_fallback(xml)
-        latex = count_latex_markers(xml)
+        latex = count_latex_markers(xml, style_meta=style_meta, include_textboxes=True)
         counts[f"{prefix}_omath"] = omath
         counts[f"{prefix}_latex"] = latex
     counts["total"] = sum(counts.values())
     return counts
 
 
+def header_footer_equations_report(items: dict[str, bytes], style_meta: dict | None = None) -> dict:
+    """Count remaining OMML / LaTeX formulas in word/header*.xml and word/footer*.xml."""
+    counts = {
+        "headers_omath": 0,
+        "headers_latex": 0,
+        "footers_omath": 0,
+        "footers_latex": 0,
+    }
+    for name, raw in items.items():
+        lower = name.lower()
+        if re.fullmatch(r"word/header\d*\.xml", lower):
+            prefix = "headers"
+        elif re.fullmatch(r"word/footer\d*\.xml", lower):
+            prefix = "footers"
+        else:
+            continue
+        xml = raw.decode("utf-8", errors="replace")
+        omath, _ = count_omath_outside_fallback(xml)
+        latex = count_latex_markers(xml, style_meta=style_meta, include_textboxes=True)
+        counts[f"{prefix}_omath"] += omath
+        counts[f"{prefix}_latex"] += latex
+    counts["total"] = sum(counts.values())
+    return counts
+
+
+def textbox_equations_report(xml: str, style_meta: dict | None = None) -> dict:
+    """Count remaining OMML / LaTeX formulas inside <w:txbxContent> outside mc:Fallback."""
+    root = etree.fromstring(xml.encode("utf-8"))
+    omath = 0
+    latex = 0
+    for p in root.iter(f"{{{W_NS}}}p"):
+        if in_mc_fallback(p) or not is_in_textbox(p):
+            continue
+        if is_code_paragraph(p, style_meta):
+            continue
+        if has_direct_omath(p):
+            omath += len([
+                el for el in p.iter()
+                if local_name(el) == "oMath" and not in_mc_fallback(el)
+            ])
+        txt = para_w_text(p)
+        if txt:
+            latex += _count_latex_in_text(txt)
+    return {"omath": omath, "latex": latex, "total": omath + latex}
+
+
+def count_exact_spacing_equations(xml: str, style_meta: dict | None = None) -> int:
+    """Count equation paragraphs whose effective line spacing is ``lineRule='exact'``."""
+    root = etree.fromstring(xml.encode("utf-8"))
+    n = 0
+    for p in root.iter(f"{{{W_NS}}}p"):
+        if in_mc_fallback(p):
+            continue
+        if not (has_mathtype_object(p) or has_direct_omath(p)):
+            continue
+        if effective_exact_line_spacing(p, style_meta) is not None:
+            n += 1
+    return n
+
+
 def count_omath_outside_fallback(xml: str) -> tuple[int, int]:
-    """OMML equations in the body vs. kept as mc:Fallback copies."""
-    fallback = len(_OMATH_RE.findall("".join(_FALLBACK_RE.findall(xml))))
-    cleaned = _FALLBACK_RE.sub("", xml)
-    body = len(_OMATH_RE.findall(cleaned))
+    """OMML equations outside vs. kept inside mc:Fallback copies."""
+    try:
+        root = etree.fromstring(xml.encode("utf-8"))
+    except etree.XMLSyntaxError:
+        fallback = len(_OMATH_RE.findall("".join(_FALLBACK_RE.findall(xml))))
+        cleaned = _FALLBACK_RE.sub("", xml)
+        body = len(_OMATH_RE.findall(cleaned))
+        return body, fallback
+    body = fallback = 0
+    for el in root.iter():
+        if local_name(el) == "oMath":
+            if in_mc_fallback(el):
+                fallback += 1
+            else:
+                body += 1
     return body, fallback
 
 
 def validate(docx: str, allow_omath: bool = False) -> dict:
     items = read_docx_items(docx)
+    style_meta = collect_style_metadata(items)
     xml = items["word/document.xml"].decode("utf-8")
     ole_objects = xml.count("<w:object")
     mathtype_objects = (xml.count('ProgID="Equation.DSMT4"')
                         + xml.count('ProgID="Equation.DSMT6"'))
-    omath, fallback_omath = count_omath_outside_fallback(xml)
-    markers = count_latex_markers(xml)
-    residue = count_latex_residue(xml)
+    omath_all, fallback_omath = count_omath_outside_fallback(xml)
+    tb_eqs = textbox_equations_report(xml, style_meta=style_meta)
+    omath = max(0, omath_all - tb_eqs["omath"])
+    markers = count_latex_markers(xml, style_meta=style_meta, include_textboxes=False)
+    residue = count_latex_residue(xml, style_meta=style_meta, include_textboxes=False)
     fields = xml.count("MTPlaceRef")
     numbers = number_values(xml)
     text_numbers = text_equation_numbers(xml)
     cross_refs = cross_reference_report(xml)
     red_errors = red_error_objects_report(items)
-    notes_eqs = notes_equations_report(items)
+    notes_eqs = notes_equations_report(items, style_meta=style_meta)
+    hf_eqs = header_footer_equations_report(items, style_meta=style_meta)
+    exact_spacing = count_exact_spacing_equations(xml, style_meta=style_meta)
 
     errors = []
     warnings = []
@@ -515,6 +652,11 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
     if numbers and numbers != list(range(1, len(numbers) + 1)):
         errors.append(f"equation numbers not sequential: {numbers}")
     errors.extend(check_text_numbers(text_numbers))
+    if exact_spacing > 0:
+        warnings.append(
+            f"{exact_spacing} equation paragraph(s) use exact line spacing "
+            "(lineRule='exact'), which may clip equations"
+        )
     if cross_refs["broken"]:
         warnings.append(
             f"{cross_refs['broken']} cross-reference field(s) point to "
@@ -524,6 +666,16 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
             f"{cross_refs['mathtype_refs']} MathType reference field(s) / "
             f"{cross_refs['gotobutton']} GOTOBUTTON field(s) present; "
             "update fields (Ctrl+A, F9) and inspect references after conversion")
+    if tb_eqs["total"] > 0:
+        warnings.append(
+            f"{tb_eqs['total']} unconverted equation(s) found inside text boxes "
+            "(not converted automatically by Word COM)"
+        )
+    if hf_eqs["total"] > 0:
+        warnings.append(
+            f"{hf_eqs['total']} unconverted equation(s) found in headers/footers "
+            "(only word/document.xml is converted automatically)"
+        )
     if notes_eqs["total"] > 0:
         warnings.append(
             f"{notes_eqs['total']} unconverted equation(s) found in footnotes/endnotes "
@@ -544,10 +696,13 @@ def validate(docx: str, allow_omath: bool = False) -> dict:
         "missing_previews": red_errors["missing_previews"],
         "unsupported_previews": red_errors["unsupported_previews"],
         "unchecked_previews": red_errors["unchecked_previews"],
+        "exact_spacing_equations": exact_spacing,
         "number_fields": fields,
         "numbers": numbers,
         "text_numbers": text_numbers,
         "cross_references": cross_refs,
+        "textbox_equations": tb_eqs,
+        "header_footer_equations": hf_eqs,
         "notes_equations": notes_eqs,
         "errors": errors,
         "warnings": warnings,

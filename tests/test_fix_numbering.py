@@ -13,7 +13,13 @@ import zipfile
 
 from lxml import etree
 
-from docx2mathtype.fix_numbering import ensure_number_tabs, fix, page_tab_stops, para_text
+from docx2mathtype.fix_numbering import (
+    ensure_number_tabs,
+    fix,
+    fix_exact_line_spacing,
+    page_tab_stops,
+    para_text,
+)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
@@ -132,6 +138,58 @@ class TestFixNumbering(unittest.TestCase):
             pos1 = [t.get(f"{{{W}}}pos") for t in tab_groups[1].findall(f"{{{W}}}tab")]
             self.assertEqual(pos0, ["4513", "9026"])
             self.assertEqual(pos1, ["2160", "4320"])
+        finally:
+            os.remove(path)
+
+    def test_exact_line_spacing_relaxed_direct_and_style_inherited_only_on_equations(self):
+        styles = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="{W}">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:pPr><w:spacing w:line="440" w:lineRule="exact"/></w:pPr>
+  </w:style>
+</w:styles>"""
+        body = (
+            _p('<w:r><w:t>普通正文段落保持固定行距</w:t></w:r>')
+            + _p('<w:r><w:t>含公式段落 </w:t></w:r>' + _obj())
+            + '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' + _obj() + '</w:p>'
+        )
+        fd, path = tempfile.mkstemp(suffix=".docx")
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr(
+                    "[Content_Types].xml",
+                    '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+                )
+                z.writestr("word/styles.xml", styles)
+                z.writestr("word/document.xml", DOC_TEMPLATE.format(w=W, m=M, body=body))
+
+            rep = fix_exact_line_spacing(path)
+            self.assertEqual(rep["exact_spacing_fixed"], 2)
+            out = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            paras = out.findall(f".//{{{W}}}p")
+            # Plain paragraph untouched (no override spacing added)
+            self.assertIsNone(paras[0].find(f"{{{W}}}pPr"))
+            # Inherited exact spacing -> explicit atLeast with 440
+            sp1 = paras[1].find(f"{{{W}}}pPr/{{{W}}}spacing")
+            self.assertEqual(sp1.get(f"{{{W}}}lineRule"), "atLeast")
+            self.assertEqual(sp1.get(f"{{{W}}}line"), "440")
+            # Direct exact spacing -> atLeast keeping 400
+            sp2 = paras[2].find(f"{{{W}}}pPr/{{{W}}}spacing")
+            self.assertEqual(sp2.get(f"{{{W}}}lineRule"), "atLeast")
+            self.assertEqual(sp2.get(f"{{{W}}}line"), "400")
+        finally:
+            os.remove(path)
+
+    def test_embedded_drawing_is_never_merged_with_following_number(self):
+        body = _p('<w:r><w:drawing/></w:r>') + _p('<w:r><w:t>(1)</w:t></w:r>')
+        path = _write_docx(body)
+        try:
+            rep = fix(path)
+            self.assertEqual(rep["merged"], 0)
+            out = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            self.assertEqual(len(out.findall(f".//{{{W}}}p")), 2)
         finally:
             os.remove(path)
 
