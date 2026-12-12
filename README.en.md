@@ -113,20 +113,20 @@ pip install -e .
 # 0) Environment check (Python, dependencies, packaged scripts, Office XSL, running Word/MathType)
 docx2mt doctor
 
-# 1) Read-only preflight scan (counts formulas, tables, unsupported LaTeX, footnotes without writing files)
+# 1) Read-only preflight scan (formulas, detected chapters, tables, textboxes, headers/footers, footnotes, exact spacing)
 docx2mt convert in.docx --dry-run
 
-# 2) Standard Word + MathType pipeline (auto-detects OMML, sanitizes, fills tables, fixes numbering, validates)
+# 2) Standard Word + MathType pipeline (OMML, sanitize, table OLE transplant, numbering & line-spacing fix, validate)
 docx2mt convert in.docx -o out.docx
 
-# 3) Multi-chapter numbering (2-1), (3-1) + reference sync + PDF export
-docx2mt convert in.docx -o out.docx --chapters --pdf out.pdf
+# 3) Multi-chapter numbering (2-1) / (2.1) / appendix (A-1) + auto-number + reference sync + PDF export
+docx2mt convert in.docx -o out.docx --chapters --number-style dot --auto-number --pdf out.pdf
 
 # 4) Cross-platform pure-Python offline mode (Linux / macOS / CI)
 docx2mt convert in.docx -o out.docx --offline --chapters
 ```
 
-> Note: `--chapters`, `--renumber-chapter`, and `--strip-numbering` are mutually exclusive; `--offline` does not support `--renumber-chapter`, `--strip-numbering`, or `--resume`.
+> Note: `--chapters`, `--renumber-chapter`, and `--strip-numbering` are mutually exclusive; `--auto-number` requires `--chapters`; Word mode uses `--table-mode transplant` by default (use `--table-mode offline` for pure-Python table fill); `--offline` does not support `--renumber-chapter`, `--strip-numbering`, or `--resume`.
 
 Individual subcommands remain available for step-by-step control (or via `docx2mt <subcommand>`).
 
@@ -247,11 +247,12 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 | Accents & stacking (`\hat` / `\bar` / `\vec` / `\dot` / `\ddot`, `\overset` / `\underset` / `\substack`) | ✅ | ✅ | — |
 | Font commands (`\mathbf` / `\mathcal` / `\mathrm` / `\boldsymbol`) | ✅ | ✅ | — |
 | `\mid` conditional bar | ✅ | ✅ | Normalized to `|` by `sanitize_latex` |
-| Multi-line environments (`aligned` / `split` / `gather` / `align` / `multline` / `eqnarray`) | ⚠️ | ⚠️ | Rewritten to `matrix`; alignment semantics lost. Bare environments without `$...$` / `\[...\]` are wrapped as display math (`bare_env_wrapped`) |
+| Multi-line environments (`aligned` / `split` / `gather` / `align` / `multline` / `eqnarray` / `flalign`) | ⚠️ | ⚠️ | Rewritten to `matrix`; `subequations` unwrapped; bare & multi-paragraph environments wrapped (`%` comments stripped, `\\` restored) |
+| `\(...\)` inline, Unicode symbols (`℃`, `°`, `≤`, Greek), `\bm` / `\operatorname` | ✅ | ✅ | Normalized automatically by `sanitize_latex` (code-styled paragraphs skipped) |
 | `\label` / `\nonumber` / `\notag` | ⚠️ | ⚠️ | Stripped before conversion |
 | Chinese `\text{}` | ⚠️ | ✅ | Moved out in reading order; skipped inside environments; CJK-only display formulas trigger `cjk_only_formula` warning |
-| Table cells | ⚠️ | ✅ | Skipped in Word path, filled by offline path (10 pt) |
-| Numbering | ✅ | ✅ | Keep / single / multi-chapter `(2-1)` / strip; dynamic tab stops from section width |
+| Table cells | ✅ | ✅ | Word mode defaults to `table_transplant` (renders via real MathType in a donor doc and transplants OLE + WMF previews; leftovers fall back to offline); offline mode uses 10 pt OLE |
+| Numbering & layout protection | ✅ | ✅ | Keep / single / multi-chapter `(2-1)`, `(2.1)`, appendix `(A-1)` / `--auto-number` / idempotent re-run / range & table refs; relaxes `lineRule="exact"` → `atLeast` on equation paragraphs; ignores TOC & code blocks |
 | Unsupported macros/packages (`\ce{}`, `\SI{}`, `\newcommand`, `\def`, `\tag{}`, `alignat`) | ❌ | ❌ | Flagged by preflight `unsupported_latex`; MathType renders red error text, caught by `red_error_objects` (`ok: false`) |
 
 ## Validation and visual check
@@ -269,10 +270,11 @@ Validation report highlights:
 - `red_error_objects` / `red_error_details`: scans `.wmf` / `.emf` / `.png` preview images linked to MathType OLE objects for red draws (WMF/EMF decode drawn text and fail `ok: false` when a backslash command such as `\ce{}` or `\SI{}` appears). Verified against real MathType 7 samples: `\ce{H2O}` and `\SI{10}{\metre}` are caught, while a normal fraction is not misreported.
 - `red_colored_objects`: WMF/EMF red text without a backslash (possibly intentional `\color{red}`); emits a **warning** only.
 - `missing_previews` / `unsupported_previews` (total `unchecked_previews`): separates objects without preview images (such as offline table OLEs) from unsupported preview formats (e.g. palette/16-bit/interlaced PNGs).
-- `notes_equations`: checks `word/footnotes.xml` and `word/endnotes.xml` for unconverted equations and emits a warning if present.
+- `exact_spacing_equations`: flags equation paragraphs whose effective spacing (direct or inherited from `styles.xml`) is `lineRule="exact"` (clipping risk); `fix_numbering` relaxes these to `atLeast` by default (`--keep-line-spacing` opts out).
+- `textbox_equations` / `header_footer_equations` / `notes_equations`: scans text boxes, headers/footers, and footnotes/endnotes for unconverted equations and emits warnings if present.
 - `cross_references`: counts `word_ref_fields`, `resolved` / `broken` (`broken_targets`), and `mathtype_refs` / `gotobutton`. Broken references emit warnings; refresh with `Ctrl+A → F9` after conversion.
 
-`sanitize_latex` also reports `cjk_skipped_in_env`, `cjk_only_formula`, `multiline_bare_env_merged`, `bare_env_wrapped`, and `unsupported_latex`.
+`sanitize_latex` also reports `paren_inline_normalized`, `unicode_normalized`, `macros_normalized`, `code_paragraphs_skipped`, `cjk_skipped_in_env`, `cjk_only_formula`, `multiline_bare_env_merged`, `bare_env_wrapped`, and `unsupported_latex`.
 
 An OLE object in the PDF is drawn from MathType's cached metafile: a blank box means a broken cache. Check centering, right-aligned numbers, flattened fractions/limits, and equation size against body text.
 
@@ -298,7 +300,7 @@ The offline path is cross-platform (Python ≥ 3.12). The Word path is Windows-o
 
 ### Can it convert formulas inside table cells?
 
-Yes. The Word path skips tables and reports `skipped_in_table`; run `offline.py` afterwards to fill the table cells. It does not touch already-converted MathType objects.
+Yes. With `docx2mt convert`, Word mode defaults to `table_transplant` — rendering table formulas via real MathType in a temporary donor document and transplanting genuine OLE objects + WMF previews back into table cells (with automatic `offline.py` fallback for any leftovers). You can also pass `--table-mode offline` or run `offline.py` directly. Existing body MathType objects are untouched.
 
 ### Will it break my document layout?
 

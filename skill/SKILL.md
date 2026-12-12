@@ -23,7 +23,7 @@ Operate on an existing .docx. Do not rebuild the document from Markdown.
 ```bash
 docx2mt doctor --json
 docx2mt convert in.docx --dry-run --json
-docx2mt convert in.docx -o out.docx [--chapters] [--offline] [--pdf out.pdf]
+docx2mt convert in.docx -o out.docx [--chapters [--number-style dash|dot] [--auto-number]] [--table-mode transplant|offline] [--offline] [--pdf out.pdf]
 ```
 
 Run `docx2mt doctor --json` first to verify Word/offline readiness, and
@@ -41,18 +41,17 @@ fine-grained control.
 python -m docx2mathtype.sanitize_latex stage1.docx --json
 ```
 
-Rewrites `aligned` / `split` / `gather` / `align` / `multline` / `eqnarray`
-(and `*` variants) to `matrix` (alignment is lost but the formula renders),
-strips `\label{...}` / `\nonumber` / `\notag`, wraps bare display environments
-that lack `$...$` / `\[...\]` delimiters as `$$...$$` (`bare_env_wrapped`),
-moves Chinese `\text{中文}` out of the formula in reading order
-(`cjk_skipped_in_env` skips environments such as `cases`; `cjk_only_formula`
-warns if a display formula becomes plain text), normalizes full-width `＄`,
-replaces `\mid` with `|`, and flags unsupported macros (`\ce{}`, `\SI{}`,
-`\newcommand`, `\def`, `\tag{}`, `alignat`) in `unsupported_latex`.
-Report `cjk_out_of_formula`, `cjk_skipped_in_env`, `cjk_only_formula`,
-`bare_env_wrapped`, `mid_normalized`, and `unsupported_latex` in the JSON
-output.
+Rewrites `aligned` / `split` / `gather` / `align` / `multline` / `eqnarray` /
+`flalign` (and `*` variants) to `matrix` (alignment is lost but the formula
+renders), unwraps `equation` / `displaymath` / `subequations`, normalizes
+`\(...\)` inline math to `$...$`, rewrites `\bm{}` → `\mathbf{}`,
+`\operatorname[*]{}` → `\mathrm{}`, and Unicode math/unit symbols (`℃`, `°`,
+`≤`, `×`, Greek letters) outside `\text{}`, strips `\label{...}` / `\nonumber`
+/ `\notag` and `%` comments in merged multi-paragraph bare environments, wraps
+bare display environments (`bare_env_wrapped` / `multiline_bare_env_merged`),
+moves Chinese `\text{中文}` out of formulas in reading order, skips code-styled
+paragraphs (`code_paragraphs_skipped`), normalizes full-width `＄`, replaces
+`\mid` with `|`, and flags unsupported macros in `unsupported_latex`.
 
 ### 1. Inspect the input
 
@@ -145,17 +144,18 @@ Removes trailing number text from display-equation paragraphs (including
 number paragraphs pushed out by MathType) without adding new numbers.
 Inline formulas are unaffected.
 
-### 4d. Chapter-based numbering (multi-chapter documents)
+### 4d. Chapter-based numbering (multi-chapter & appendix documents)
 
 ```bash
-python -m docx2mathtype.renumber_chapters out.docx --json
+python -m docx2mathtype.renumber_chapters out.docx [--style dash|dot] [--auto-number] --json
 ```
 
-Scans level-1 headings (`2  系统建模`) and rewrites display-equation numbers
-as `(2-1)`, `(2-2)`, …; in-text references such as `式 (2)` are updated to
-the new labels. Only text changes — MathType objects and tabs stay intact.
-`convert.ps1 -RenumberChapter N` is the single-chapter variant (whole document
-becomes `(N-1)`, `(N-2)`, …).
+Scans level-1 headings (including `word/styles.xml` `outlineLvl=0`, `第2章`,
+`第二章`, `Chapter 2`, `附录 A` / `Appendix A`) while ignoring TOC controls,
+`TOC*` styles, lower headings, and body prose sentences. Supports idempotent
+re-numbering after incremental edits, optional `--auto-number` for unnumbered
+display equations, and updates single & range references (`式 (1)-(3)`,
+`方程 (2)`, `Eqs. (1) and (2)`) across both body paragraphs and table cells.
 
 ### 5. Validate
 

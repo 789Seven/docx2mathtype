@@ -115,20 +115,20 @@ pip install -e .
 # 0) 环境自检（检查 Python/依赖/脚本/Office XSL/是否有 Word 进程占用）
 docx2mt doctor
 
-# 1) 只读预检（不写文件，提前统计公式数、表格公式、不支持语法与脚注提醒）
+# 1) 只读预检（不写文件，提前统计公式数、章节识别、表格/文本框/页眉页脚/脚注与固定行距风险）
 docx2mt convert in.docx --dry-run
 
-# 2) 标准 Word + MathType 流程（自动检测 OMML、预处理、补转表格、修编号、校验）
+# 2) 标准 Word + MathType 流程（自动检测 OMML、预处理、表格真对象移植、修编号与固定行距、校验）
 docx2mt convert in.docx -o out.docx
 
-# 3) 多章编号 (2-1)、(3-1) + 正文引用同步 + 导出 PDF 目检
-docx2mt convert in.docx -o out.docx --chapters --pdf out.pdf
+# 3) 多章编号 (2-1) / (2.1) / 附录 (A-1) + 无编号显示式自动编号 + 引用同步 + PDF 目检
+docx2mt convert in.docx -o out.docx --chapters --number-style dot --auto-number --pdf out.pdf
 
 # 4) 无 Word / MathType 的纯 Python 离线流程（Linux / macOS / CI）
 docx2mt convert in.docx -o out.docx --offline --chapters
 ```
 
-> 注：`--chapters`、`--renumber-chapter`、`--strip-numbering` 三者互斥；`--offline` 模式不支持 `--renumber-chapter`、`--strip-numbering` 和 `--resume`。
+> 注：`--chapters`、`--renumber-chapter`、`--strip-numbering` 三者互斥；`--auto-number` 需搭配 `--chapters`；Word 模式下表格默认走 `--table-mode transplant`（可用 `--table-mode offline` 回退纯 Python）；`--offline` 模式不支持 `--renumber-chapter`、`--strip-numbering` 和 `--resume`。
 
 如需分步控制，也可按下方子命令拆解运行（或使用 `docx2mt <subcommand>`）。
 
@@ -255,13 +255,13 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 | 分式、根式、上下标、求和/积分（含上下限）、括号、范数 | ✅ | ✅ | 离线路径下部分上下限可能落到右侧 |
 | 矩阵（`matrix` / `bmatrix` / `pmatrix` / `vmatrix`）、分段（`cases`）、`array` | ✅ | ✅ | — |
 | 顶饰与叠置（`\hat` / `\bar` / `\vec` / `\dot` / `\ddot`、`\overset` / `\underset` / `\substack`） | ✅ | ✅ | — |
-| 字体命令（`\mathbf` / `\mathcal` / `\mathrm` / `\boldsymbol`） | ✅ | ✅ | — |
+| 字体与常见宏（`\mathbf` / `\mathcal` / `\mathrm` / `\bm` / `\operatorname`） | ✅ | ✅ | `sanitize_latex` 自动将 `\bm{}` → `\mathbf{}`、`\operatorname[*]{}` → `\mathrm{}`，并规范公式内 Unicode 符号（`℃` / `°` / `≤` / `×` / 希腊字母）与 `\(...\)` 行内公式 |
 | `\mid` 条件竖线 | ✅ | ✅ | `sanitize_latex` 自动归一化为 `|` |
-| 多行环境（`aligned` / `split` / `gather` / `align` / `multline` / `eqnarray`） | ⚠️ | ⚠️ | 自动降级为 `matrix`，对齐语义丢失；裸环境（无 `$...$` / `\[...\]`）自动包装为 `$$...$$`，计入 `bare_env_wrapped` |
+| 多行环境（`aligned` / `split` / `gather` / `align` / `multline` / `eqnarray` / `flalign`） | ⚠️ | ⚠️ | 自动降级为 `matrix`，`subequations` 自动拆壳；裸环境及跨段裸环境自动包装（剥离 `%` 注释并补回 `\\`），计入 `bare_env_wrapped` / `multiline_bare_env_merged` |
 | `\label` / `\nonumber` / `\notag` | ⚠️ | ⚠️ | 自动剥离，避免 MathType 报红 |
 | 中文 `\text{}` | ⚠️ | ✅ | 按原文语序移出公式；环境内跳过；整式纯中文显示式触发 `cjk_only_formula` 告警 |
-| 表格内公式 | ⚠️ | ✅ | Word 路径跳过，离线路径自动补转（字号固定 10pt） |
-| 编号排版 | ✅ | ✅ | 保留 / 单章 / 多章 `(2-1)` / 去编号；动态读取版心宽度设置 tab |
+| 表格内公式 | ✅ | ✅ | Word 模式默认经临时文档真渲染后移植 OLE + WMF 预览图（`--table-mode transplant`，失败项自动回退离线）；离线模式纯 Python 转换（字号固定 10pt） |
+| 编号与排版保护 | ✅ | ✅ | 保留 / 单章 / 多章 `(2-1)`、`(2.1)`、附录 `(A-1)` / `--auto-number` / 增量幂等重排 / 范围与表内引用同步；自动放松含公式段落的固定行距（`exact` → `atLeast`），跳过目录与代码块 |
 | 扩展包与宏（`\ce{}`、`\SI{}`、`\newcommand`、`\def`、`\tag{}`、`alignat`） | ❌ | ❌ | 预检 `unsupported_latex` 拦截；强转入 MathType 会产生红字，由 `validate` 的 `red_error_objects` 检出并置 `ok: false` |
 
 ## 校验与目检
@@ -279,10 +279,11 @@ python -c "import fitz; d=fitz.open('out.pdf'); d[0].get_pixmap(dpi=140).save('o
 - `red_error_objects` / `red_error_details`：扫描每个 MathType 对象关联的 `.wmf` / `.emf` / `.png` 缓存预览图中的红色绘制记录（WMF/EMF 会解码文本，含 `\` 的未识别命令判为红字错误并置 `ok: false`）。已用真实 MathType 7 样本验证：`\ce{H2O}`、`\SI{10}{\metre}` 被准确检出，正常分式未误报。
 - `red_colored_objects`：WMF/EMF 中红色但不含反斜杠的文本（可能是用户有意使用 `\color{red}`），只给 **warning**，不判失败。
 - `missing_previews` / `unsupported_previews`（合计 `unchecked_previews`）：区分“对象本身无预览图（如离线生成的表格 OLE）”与“非 8-bit RGB/RGBA PNG 等无法解析预览”。
-- `notes_equations`：扫描 `word/footnotes.xml` / `word/endnotes.xml` 中的残余公式并给 warning 提示。
+- `exact_spacing_equations`：检测含公式段落（含继承自 `styles.xml` 的正文样式）是否仍使用固定行距（`lineRule="exact"`，可能截断公式），默认由 `fix_numbering` 自动放松为 `atLeast`（`--keep-line-spacing` 可关闭）。
+- `textbox_equations` / `header_footer_equations` / `notes_equations`：分别扫描文本框、页眉/页脚与脚注/尾注中的残余公式并给 warning 提示。
 - `cross_references`：统计 `word_ref_fields`、`resolved` / `broken`（`broken_targets`）与 `mathtype_refs` / `gotobutton`；断链给 **warning**，转换后请按 `Ctrl+A → F9` 刷新。
 
-`sanitize_latex` 报告新增字段：`cjk_skipped_in_env`（环境内中文跳过数）、`cjk_only_formula`（纯中文显示式告警数）、`multiline_bare_env_merged`（跨段裸环境合并数）、`bare_env_wrapped`（裸环境包装数）、`unsupported_latex`（转换前识别的不支持宏包/命令列表）。
+`sanitize_latex` 报告字段还包括：`paren_inline_normalized`（`\(...\)` 规范数）、`unicode_normalized`（公式内 Unicode 符号规范数）、`macros_normalized`（`\bm`/`\operatorname` 规范数）、`code_paragraphs_skipped`（跳过的代码块段落数）、`cjk_skipped_in_env`、`cjk_only_formula`、`multiline_bare_env_merged`、`bare_env_wrapped`、`unsupported_latex`。
 
 PDF 里的 OLE 对象由 Word 用 MathType 缓存图渲染：空白框 = 缓存损坏；正常应看到完整公式。重点看公式居中、编号右对齐、分式/上下限是否被压扁、公式字号与正文是否协调。
 
@@ -308,7 +309,7 @@ Word 路径需要 Windows + Word + MathType 7；离线路径不需要，纯 Pyth
 
 ### 表格里的公式能处理吗？
 
-能。Word 路径会跳过表格并报告 `skipped_in_table`，随后运行 `offline.py` 补转表格内公式，不会影响已转换的正文对象。
+能。使用统一命令 `docx2mt convert` 时，Word 模式下默认通过 `table_transplant` 在临时正文文档用真 MathType 渲染表格公式并移植回表格单元格（带完整 WMF 预览与基线对齐），任何剩余项会自动回退 `offline.py`；也可用 `--table-mode offline` 直接纯 Python 补转，均不会影响已转换的正文对象。
 
 ### 会把文档排版弄乱吗？
 

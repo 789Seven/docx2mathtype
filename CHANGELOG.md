@@ -2,6 +2,24 @@
 
 All notable changes to `docx2mathtype` are documented here.
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- **Table-cell MathType OLE transplant (`table_transplant.py`)**: in Word mode, `docx2mt convert` now defaults to `--table-mode transplant`, rendering table-cell formulas via Word + MathType in a temporary donor document and transplanting genuine MathType OLE objects (with WMF previews and `<w:position>` baseline offsets) back into table cells, falling back to `offline.py` only for any leftovers.
+- **Full `\(...\)` inline LaTeX & Agent formula normalization**: end-to-end support for `\(...\)` across `sanitize_latex`, `convert.ps1`, `fallback_omml`, `table_transplant`, `doctor`, and `validate`; automatic Unicode math/unit conversion (`℃`, `℉`, `°`, `×`, `≤`, `≥`, `α`–`ω`, etc. outside `\text{}`), `\bm{}` → `\mathbf{}`, `\operatorname[*]{}` → `\mathrm{}`, `subequations` unwrapping, `flalign` → `matrix`, and `%` line-comment stripping when merging multi-paragraph bare environments.
+- **Upgraded multi-chapter numbering engine (`renumber_chapters.py`)**:
+  - `--number-style dash|dot` (`(2-1)` vs `(2.1)`), `--auto-number` (assigns chapter numbers to unnumbered display equations), and appendix chapter numbering (`附录 A` / `Appendix A` → `(A-1)` / `(A.1)`).
+  - Idempotent incremental re-numbering: safely re-runs on documents that already contain `(2-1)` / `(2.1)` / `（1）` / `[1]` plus newly inserted equations.
+  - Chained/range reference synchronization (`式 (1)-(3)`, `式 (1)~(3)`, `方程 (2)`, `Eqs. (1) and (2)`) across both body paragraphs and table cells.
+- **Exact line-spacing protection (`fix_numbering.py`, `validate.py`)**: detects and automatically relaxes `w:lineRule="exact"` → `"atLeast"` on equation paragraphs (including style-inherited fixed spacing from `word/styles.xml`, opt-out via `--keep-line-spacing`) to prevent vertical clipping of inline/display equations.
+- **Non-body equation & code-block inventory (`doctor.py`, `validate.py`, `io_utils.py`)**: scans text boxes (`textbox_equations`) and headers/footers (`header_footer_equations`), previews detected chapters (`chapters_detected`) in `--dry-run`, and skips code-styled paragraphs (`Code`, `SourceCode`, `代码块`) and `mc:Fallback` duplicates.
+
+### Fixed
+- **Image vs. MathType isolation (`convert.ps1`, `fix_numbering.py`, `renumber_chapters.py`)**: `convert.ps1` now verifies `OLEFormat.ProgID -like 'Equation.DSMT*'` instead of counting all `InlineShapes`, preventing embedded PNG/JPG figures from being treated as display equations during `-RenumberChapter` / `-StripNumbering`.
+- **TOC & body-prose chapter guard (`renumber_chapters.py`)**: parses `word/styles.xml` (`outlineLvl=0` / TOC / lower-level headings) and ignores `<w:sdt>` Table of Contents blocks, `TOC*` styles, leader lines, and body sentences starting with `"第N章..."`.
+- **Incremental offline conversion & XML-safe fallback parsing (`offline.py`, `validate.py`)**: stashes existing `mc:Fallback` subtrees across `omml-converter` so incremental offline re-runs never duplicate or nest fallback OMML; replaced regex `mc:Fallback` stripping in `validate.py` with XML tree traversal.
+- **Windows atomic write resilience (`io_utils.py`)**: retries transient `PermissionError` on `os.replace`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
