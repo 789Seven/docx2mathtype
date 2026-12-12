@@ -47,7 +47,44 @@ M = M_NS
 EQ_RE = FORMULA_RE
 
 _NARY_CHARS = {"\u2211", "\u222b", "\u220f", "\u22c2", "\u22c3"}
-_ACCENT_CHARS = {"^", "\u02c6", "\u0302", "~", "\u02dc", "\u0303", "\u00af", "\u02c9", "\u0304", "\u2192", "\u20d7", "\u02d9", "\u0307", "\u00a8", "\u0308"}
+_ACCENT_TO_COMBINING = {
+    "\u02d9": "\u0307",  # ˙ -> combining dot above (\dot)
+    "\u0307": "\u0307",
+    "\u00a8": "\u0308",  # ¨ -> combining diaeresis (\ddot)
+    "\u0308": "\u0308",
+    "\u20db": "\u20db",  # combining three dots above (\dddot)
+    "^": "\u0302",       # ^ -> combining circumflex (\hat)
+    "\u02c6": "\u0302",  # ˆ
+    "\u0302": "\u0302",
+    "~": "\u0303",       # ~ -> combining tilde (\tilde)
+    "\u02dc": "\u0303",  # ˜
+    "\u0303": "\u0303",
+    "\u2192": "\u20d7",  # → -> combining right arrow above (\vec)
+    "\u20d7": "\u20d7",
+    "\u00b4": "\u0301",  # ´ -> combining acute (\acute)
+    "\u0301": "\u0301",
+    "`": "\u0300",       # ` -> combining grave (\grave)
+    "\u0300": "\u0300",
+    "\u02c7": "\u030c",  # ˇ -> combining caron (\check)
+    "\u030c": "\u030c",
+    "\u02d8": "\u0306",  # ˘ -> combining breve (\breve)
+    "\u0306": "\u0306",
+}
+_BAR_CHARS = {"\u00af", "\u02c9", "\u0304", "\u0305", "\u2015"}
+_ACCENT_CHARS = set(_ACCENT_TO_COMBINING) | _BAR_CHARS
+_FENCE_PAIRS = {
+    ("[", "]"),
+    ("(", ")"),
+    ("{", "}"),
+    ("|", "|"),
+    ("\u2016", "\u2016"),
+    ("\u27e8", "\u27e9"),
+}
+_MML_NS = "http://www.w3.org/1998/Math/MathML"
+_CTRL_PR_PARENTS = {
+    "fPr", "dPr", "mPr", "radPr", "naryPr", "sSubPr", "sSupPr",
+    "sSubSupPr", "accPr", "barPr", "limLowPr", "limUppPr", "funcPr",
+}
 
 
 def find_mml2omml_xsl() -> str:
@@ -121,6 +158,29 @@ def _convert_mml_children(el, container: etree._Element) -> None:
                 etree.SubElement(dpr, _m("endChr"), {_m("val"): ""})
                 e = etree.SubElement(d, _m("e"))
                 _convert_mml_children(kids[1], e)
+                container.append(d)
+                return
+
+    if tag == "mrow" and len(kids) >= 3:
+        # Handle fenced patterns like <mrow><mo fence="true">[</mo><mtable>...</mtable><mo fence="true">]</mo></mrow>
+        # or \left(...\right) emitted by latex2mathml / _normalize_mathml.
+        if (
+            _local(kids[0]) == "mo"
+            and kids[0].get("fence") == "true"
+            and _local(kids[-1]) == "mo"
+            and kids[-1].get("fence") == "true"
+        ):
+            beg = (kids[0].text or "").strip()
+            end = (kids[-1].text or "").strip()
+            if beg or end:
+                d = _m_el("d")
+                dpr = etree.SubElement(d, _m("dPr"))
+                etree.SubElement(dpr, _m("begChr"), {_m("val"): beg})
+                etree.SubElement(dpr, _m("sepChr"), {_m("val"): ""})
+                etree.SubElement(dpr, _m("endChr"), {_m("val"): end})
+                e = etree.SubElement(d, _m("e"))
+                for mid in kids[1:-1]:
+                    _convert_mml_children(mid, e)
                 container.append(d)
                 return
 
@@ -209,6 +269,8 @@ def _convert_mml_children(el, container: etree._Element) -> None:
             nary = _m_el("nary")
             npr = etree.SubElement(nary, _m("naryPr"))
             etree.SubElement(npr, _m("chr"), {_m("val"): base_txt})
+            lim_loc = "undOvr" if (tag == "munderover" and base_txt in ("\u2211", "\u220f")) else "subSup"
+            etree.SubElement(npr, _m("limLoc"), {_m("val"): lim_loc})
             sub = etree.SubElement(nary, _m("sub"))
             sup = etree.SubElement(nary, _m("sup"))
             etree.SubElement(nary, _m("e"))
@@ -259,10 +321,18 @@ def _convert_mml_children(el, container: etree._Element) -> None:
             _convert_mml_children(kids[1], sup)
             container.append(nary)
             return
-        if over_txt in _ACCENT_CHARS:
+        if over_txt in _BAR_CHARS:
+            bar = _m_el("bar")
+            bpr = etree.SubElement(bar, _m("barPr"))
+            etree.SubElement(bpr, _m("pos"), {_m("val"): "top"})
+            e = etree.SubElement(bar, _m("e"))
+            _convert_mml_children(kids[0], e)
+            container.append(bar)
+            return
+        if over_txt in _ACCENT_TO_COMBINING:
             acc = _m_el("acc")
             apr = etree.SubElement(acc, _m("accPr"))
-            etree.SubElement(apr, _m("chr"), {_m("val"): over_txt})
+            etree.SubElement(apr, _m("chr"), {_m("val"): _ACCENT_TO_COMBINING[over_txt]})
             e = etree.SubElement(acc, _m("e"))
             _convert_mml_children(kids[0], e)
             container.append(acc)
@@ -362,15 +432,167 @@ def _has_empty_omml_delimiter(omml_root) -> bool:
     return False
 
 
-def latex_to_omml(latex: str, xsl=None) -> str:
-    mml = latex2mathml(_normalize_for_latex2mathml(latex))
+def _normalize_mathml(mml_root: etree._Element) -> None:
+    """Fix ``latex2mathml`` quirks before XSL / pure-Python OMML conversion.
+
+    1. ``\\dot`` / ``\\ddot`` / ``\\tilde`` / ``\\vec`` omit ``accent="true"``
+       and use non-combining spacing marks, causing ``MML2OMML.XSL`` to emit
+       ``<m:limUpp>`` (floating detached dots). Normalize to ``accent="true"``
+       with combining Unicode marks so Word renders true ``<m:acc>``.
+    2. ``\\overline`` emits U+2015; normalize to stretchy macron U+00AF so
+       ``MML2OMML.XSL`` emits stretchy ``<m:bar>``.
+    3. ``bmatrix`` / ``pmatrix`` / ``vmatrix`` / ``Bmatrix`` / ``Vmatrix`` emit
+       plain unfenced ``<mo>[</mo><mtable>...</mtable><mo>]</mo>`` siblings;
+       wrap them in a fenced ``<mrow>`` so Word emits stretchy ``<m:d>``.
+    4. Multi-letter alphabetic ``<mo>`` (e.g. ``\\det``, ``\\lim``) become
+       ``<mi mathvariant="normal">`` so ``MML2OMML.XSL`` keeps them upright.
+    """
+    for el in mml_root.iter(f"{{{_MML_NS}}}mover"):
+        kids = list(el)
+        if len(kids) != 2:
+            continue
+        over = kids[1]
+        txt = _element_text(over)
+        if txt in _ACCENT_TO_COMBINING:
+            el.set("accent", "true")
+            if _local(over) == "mo":
+                over.text = _ACCENT_TO_COMBINING[txt]
+        elif txt == "\u2015":
+            if _local(over) == "mo":
+                over.text = "\u00af"
+                over.set("stretchy", "true")
+                over.attrib.pop("accent", None)
+
+    for parent in list(mml_root.iter()):
+        if _local(parent) not in ("mrow", "math", "mtd"):
+            continue
+        i = 0
+        while i + 2 < len(parent):
+            c0, c1, c2 = parent[i], parent[i + 1], parent[i + 2]
+            if (
+                _local(c0) == "mo"
+                and _local(c1) == "mtable"
+                and _local(c2) == "mo"
+            ):
+                t0 = (c0.text or "").strip()
+                t2 = (c2.text or "").strip()
+                if (t0, t2) in _FENCE_PAIRS:
+                    wrap = etree.Element(f"{{{_MML_NS}}}mrow")
+                    parent.insert(i, wrap)
+                    for ch in (c0, c1, c2):
+                        parent.remove(ch)
+                        wrap.append(ch)
+                    c0.set("stretchy", "true")
+                    c0.set("fence", "true")
+                    c0.set("form", "prefix")
+                    c2.set("stretchy", "true")
+                    c2.set("fence", "true")
+                    c2.set("form", "postfix")
+            i += 1
+
+    for mo in list(mml_root.iter(f"{{{_MML_NS}}}mo")):
+        txt = (mo.text or "").strip()
+        if len(txt) >= 2 and txt.isascii() and txt.isalpha():
+            mo.tag = f"{{{_MML_NS}}}mi"
+            mo.set("mathvariant", "normal")
+
+
+def _make_omml_w_rpr(half_pt: str) -> etree._Element:
+    rpr = etree.Element(f"{{{W}}}rPr")
+    etree.SubElement(
+        rpr,
+        f"{{{W}}}rFonts",
+        {f"{{{W}}}ascii": "Cambria Math", f"{{{W}}}hAnsi": "Cambria Math"},
+    )
+    etree.SubElement(rpr, f"{{{W}}}sz", {f"{{{W}}}val": half_pt})
+    etree.SubElement(rpr, f"{{{W}}}szCs", {f"{{{W}}}val": half_pt})
+    return rpr
+
+
+def _apply_omml_font_size(omml_root: etree._Element, font_size_pt: float) -> None:
+    """Stamp ``<w:rPr><w:sz>`` onto every ``<m:r>`` and ``<m:ctrlPr>`` in ``omml_root``."""
+    half_pt = str(max(8, min(144, int(round(font_size_pt * 2.0)))))
+    for mr in omml_root.iter(_m("r")):
+        wrpr = mr.find(f"{{{W}}}rPr")
+        if wrpr is None:
+            wrpr = _make_omml_w_rpr(half_pt)
+            mrpr = mr.find(_m("rPr"))
+            insert_idx = (list(mr).index(mrpr) + 1) if mrpr is not None else 0
+            mr.insert(insert_idx, wrpr)
+        else:
+            for tag in ("sz", "szCs"):
+                el = wrpr.find(f"{{{W}}}{tag}")
+                if el is None:
+                    el = etree.SubElement(wrpr, f"{{{W}}}{tag}")
+                el.set(f"{{{W}}}val", half_pt)
+
+    for el in omml_root.iter():
+        if _local(el) in _CTRL_PR_PARENTS:
+            ctrl = el.find(_m("ctrlPr"))
+            if ctrl is None:
+                ctrl = etree.SubElement(el, _m("ctrlPr"))
+            wrpr = ctrl.find(f"{{{W}}}rPr")
+            if wrpr is None:
+                ctrl.append(_make_omml_w_rpr(half_pt))
+            else:
+                for tag in ("sz", "szCs"):
+                    sz_el = wrpr.find(f"{{{W}}}{tag}")
+                    if sz_el is None:
+                        sz_el = etree.SubElement(wrpr, f"{{{W}}}{tag}")
+                    sz_el.set(f"{{{W}}}val", half_pt)
+
+
+def _postprocess_omml(omml_root: etree._Element, font_size: float | None = None) -> None:
+    """Upgrade any leftover accent ``<m:limUpp>`` to ``<m:acc>`` and apply optional ``font_size``."""
+    for lim_upp in list(omml_root.iter(_m("limUpp"))):
+        lim_el = lim_upp.find(_m("lim"))
+        e_el = lim_upp.find(_m("e"))
+        if lim_el is None or e_el is None:
+            continue
+        lim_txt = _element_text(lim_el)
+        if lim_txt in _ACCENT_TO_COMBINING:
+            acc = _m_el("acc")
+            apr = etree.SubElement(acc, _m("accPr"))
+            etree.SubElement(apr, _m("chr"), {_m("val"): _ACCENT_TO_COMBINING[lim_txt]})
+            lim_upp.remove(e_el)
+            acc.append(e_el)
+            parent = lim_upp.getparent()
+            if parent is not None:
+                idx = list(parent).index(lim_upp)
+                parent.remove(lim_upp)
+                parent.insert(idx, acc)
+
+    if font_size is not None:
+        _apply_omml_font_size(omml_root, font_size)
+
+
+def latex_to_omml(
+    latex: str,
+    xsl=None,
+    font_size: float | None = None,
+    *,
+    display: bool = False,
+) -> str:
+    mml = latex2mathml(
+        _normalize_for_latex2mathml(latex),
+        display="block" if display else "inline",
+    )
     mml_root = etree.fromstring(mml.encode("utf-8"))
+    _normalize_mathml(mml_root)
+    omml_root = None
     if xsl is not None:
         result = xsl(mml_root)
-        omml_root = result.getroot()
-        if not _has_empty_omml_delimiter(omml_root):
-            return etree.tostring(omml_root, encoding="unicode")
-    return etree.tostring(mathml_to_omml(mml_root), encoding="unicode")
+        cand = result.getroot()
+        if _local(cand) == "oMathPara":
+            inner = cand.find(_m("oMath"))
+            if inner is not None:
+                cand = inner
+        if not _has_empty_omml_delimiter(cand):
+            omml_root = cand
+    if omml_root is None:
+        omml_root = mathml_to_omml(mml_root)
+    _postprocess_omml(omml_root, font_size=font_size)
+    return etree.tostring(omml_root, encoding="unicode")
 
 
 def _is_pure_text_run(el) -> bool:
@@ -385,13 +607,35 @@ def _is_pure_text_run(el) -> bool:
 
 
 class _Builder:
-    def __init__(self, xsl=None, include_tables: bool = False, style_meta: dict | None = None):
+    def __init__(
+        self,
+        xsl=None,
+        include_tables: bool = False,
+        style_meta: dict | None = None,
+        font_size: float | None = None,
+    ):
         self.xsl = xsl
         self.include_tables = include_tables
         self.style_meta = style_meta
+        self.font_size = font_size
         self.inline = 0
         self.display = 0
         self.rebuilt = 0
+
+    def _run_font_size_pt(self, runs, spans, start: int, end: int) -> float | None:
+        if self.font_size is not None:
+            return self.font_size
+        for r, r_start, r_end in spans:
+            if max(start, r_start) < min(end, r_end):
+                rpr = r.find(f"{{{W}}}rPr")
+                if rpr is not None:
+                    sz = rpr.find(f"{{{W}}}sz")
+                    if sz is not None and sz.get(f"{{{W}}}val"):
+                        try:
+                            return float(sz.get(f"{{{W}}}val")) / 2.0
+                        except ValueError:
+                            pass
+        return None
 
     def text_run(self, text: str, rpr=None):
         r = etree.Element(f"{{{W}}}r")
@@ -494,7 +738,10 @@ class _Builder:
                     pos = m.end()
                     continue
                 try:
-                    omml = latex_to_omml(tex, self.xsl)
+                    eff_sz = self._run_font_size_pt(runs, spans, m.start(), m.end())
+                    omml = latex_to_omml(
+                        tex, self.xsl, font_size=eff_sz, display=display
+                    )
                     eq = etree.fromstring(omml)
                 except Exception:
                     new_nodes.extend(
@@ -526,12 +773,21 @@ class _Builder:
         return para_changed
 
 
-def fallback(docx: str, include_tables: bool = False) -> dict:
+def fallback(
+    docx: str,
+    include_tables: bool = False,
+    font_size: float | None = None,
+) -> dict:
     xsl = _load_mml2omml_xsl()
     items = read_docx_items(docx)
     style_meta = collect_style_metadata(items)
     root = etree.fromstring(items["word/document.xml"])
-    builder = _Builder(xsl, include_tables=include_tables, style_meta=style_meta)
+    builder = _Builder(
+        xsl,
+        include_tables=include_tables,
+        style_meta=style_meta,
+        font_size=font_size,
+    )
     for para in root.findall(f".//{{{W}}}p"):
         builder.build_paragraph(para)
     items["word/document.xml"] = etree.tostring(

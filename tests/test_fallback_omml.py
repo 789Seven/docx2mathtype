@@ -212,6 +212,67 @@ class TestFallbackOmml(unittest.TestCase):
         self.assertIn("H", txt_norm)
         self.assertIn("\u03b8", txt_norm)
 
+    def test_combining_accents_stretchy_matrices_upright_det_and_font_size(self):
+        from docx2mathtype.fallback_omml import _load_mml2omml_xsl
+
+        xsl_candidates = [None]
+        real_xsl = _load_mml2omml_xsl()
+        if real_xsl is not None:
+            xsl_candidates.append(real_xsl)
+
+        for xsl in xsl_candidates:
+            # 1. \dot, \ddot, \tilde, \vec must emit <m:acc> with combining marks, never <m:limUpp>
+            for tex, expected_chr in (
+                (r"\dot{x}", "\u0307"),
+                (r"\ddot{\theta}", "\u0308"),
+                (r"\tilde{x}", "\u0303"),
+                (r"\vec{v}", "\u20d7"),
+                (r"\mathbf{\dot{x}}", "\u0307"),
+            ):
+                om = etree.fromstring(latex_to_omml(tex, xsl=xsl))
+                self.assertEqual(om.findall(f".//{{{M}}}limUpp"), [], msg=tex)
+                acc_chrs = [el.get(f"{{{M}}}val") for el in om.findall(f".//{{{M}}}acc/{{{M}}}accPr/{{{M}}}chr")]
+                self.assertEqual(acc_chrs, [expected_chr], msg=tex)
+
+            # 2. \bar and \overline emit <m:bar>
+            for tex in (r"\bar{x}", r"\overline{AB}"):
+                om = etree.fromstring(latex_to_omml(tex, xsl=xsl))
+                self.assertTrue(om.findall(f".//{{{M}}}bar"), msg=tex)
+
+            # 3. bmatrix / pmatrix / vmatrix emit stretchy <m:d> wrapping matrix / eqArr
+            for env, beg_expected, end_expected in (
+                ("bmatrix", "[", "]"),
+                ("vmatrix", "|", "|"),
+            ):
+                tex = rf"\mathbf{{A}} = \begin{{{env}}} 0 & 1 \\ 2 & 3 \end{{{env}}}"
+                om = etree.fromstring(latex_to_omml(tex, xsl=xsl))
+                d_el = om.find(f".//{{{M}}}d")
+                self.assertIsNotNone(d_el, msg=tex)
+                self.assertEqual(d_el.find(f"{{{M}}}dPr/{{{M}}}begChr").get(f"{{{M}}}val"), beg_expected)
+                self.assertEqual(d_el.find(f"{{{M}}}dPr/{{{M}}}endChr").get(f"{{{M}}}val"), end_expected)
+                self.assertIsNotNone(d_el.find(f".//{{{M}}}m"))
+
+            # 4. \det stays upright (<m:sty m:val="p"/>)
+            om_det = etree.fromstring(latex_to_omml(r"\det(\lambda \mathbf{I} - \mathbf{A}) = 0", xsl=xsl))
+            upright_texts = [
+                "".join(r.itertext())
+                for r in om_det.findall(f".//{{{M}}}r")
+                if r.find(f"{{{M}}}rPr/{{{M}}}sty") is not None
+                and r.find(f"{{{M}}}rPr/{{{M}}}sty").get(f"{{{M}}}val") == "p"
+            ]
+            self.assertIn("det", upright_texts)
+
+            # 5. display=True centers \sum limits (undOvr) while keeping \int side limits (subSup)
+            om_sum = etree.fromstring(latex_to_omml(r"\sum_{i=1}^n P_i", xsl=xsl, display=True))
+            lim_loc = om_sum.find(f".//{{{M}}}naryPr/{{{M}}}limLoc")
+            self.assertIsNotNone(lim_loc)
+            self.assertEqual(lim_loc.get(f"{{{M}}}val"), "undOvr")
+
+            # 6. font_size=10.0 stamps <w:sz w:val="20"/> onto <m:r>
+            om_sz = etree.fromstring(latex_to_omml(r"x + y = 1", xsl=xsl, font_size=10.0))
+            sz_vals = {el.get(f"{{{W}}}val") for el in om_sz.findall(f".//{{{M}}}r/{{{W}}}rPr/{{{W}}}sz")}
+            self.assertEqual(sz_vals, {"20"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,11 +256,10 @@ def run_pipeline(
     has_doc_prefs, doc_prefs_text = mt_prefs.extract_docx_mt_prefs(in_abs)
     skip_cjk_in_word = (not is_offline) and (nested_cjk != "mathtype")
     has_mt6 = (not is_offline) and (mt_prefs.find_mt6_dll() is not None)
-    effective_offline_size = font_size
-    if effective_offline_size is None and eqp_path:
-        effective_offline_size = _extract_full_pt_from_eqp(eqp_path)
-    if effective_offline_size is None:
-        effective_offline_size = 12.0
+    explicit_offline_size = font_size
+    if explicit_offline_size is None and eqp_path:
+        explicit_offline_size = _extract_full_pt_from_eqp(eqp_path)
+    effective_offline_size = explicit_offline_size if explicit_offline_size is not None else 12.0
 
     report: dict = {
         "input": in_abs,
@@ -322,7 +321,9 @@ def run_pipeline(
             if is_offline:
                 shutil.copy2(stage, out_abs)
                 report["steps"]["offline"] = offline.offline_convert(
-                    out_abs, font_size=effective_offline_size
+                    out_abs,
+                    font_size=effective_offline_size,
+                    omml_font_size=explicit_offline_size,
                 )
             else:
                 ps_rep = _run_ps_convert(

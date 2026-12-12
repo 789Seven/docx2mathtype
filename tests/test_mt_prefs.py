@@ -129,7 +129,7 @@ class TestMtPrefsAndOfflineMtef(unittest.TestCase):
             # tmSUB (0x1B) must be followed by FULL (0x0A) after END so '=' stays full size
             sub_idx = mtef.find(bytes([0x03, 0x00, 0x1B, 0x00, 0x00]))
             self.assertGreater(sub_idx, 0)
-            eq_idx = mtef.find(bytes([0x02, 0x00, 6 + 128, ord("="), 0x00]), sub_idx)
+            eq_idx = mtef.find(bytes([0x02, 0x04, 6 + 128, ord("="), 0x00, 0x3D]), sub_idx)
             self.assertGreater(eq_idx, sub_idx)
             self.assertEqual(mtef[eq_idx - 1], 0x0A)  # FULL reset right before '='
         finally:
@@ -155,6 +155,63 @@ class TestMtPrefsAndOfflineMtef(unittest.TestCase):
         # Contains META_SETWINDOWORG (0x020b) and META_SETWINDOWEXT (0x020c)
         self.assertIn(struct.pack("<IHhh", 5, 0x020B, 0, 0), fixed)
         self.assertIn(struct.pack("<IHhh", 5, 0x020C, 320, 640), fixed)
+
+    def test_offline_mtef_embell_accents_matrix_fences_symbol_enc8_and_integral(self):
+        body = (
+            r'<w:p><w:r><w:t>$x$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$(M+m)\ddot{x} + ml\ddot{\theta}\cos\theta - b\dot{x} = F$$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$\mathbf{A} = \begin{bmatrix} 0 &amp; 1 \\ -2 &amp; 3 \end{bmatrix}$$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$u = \begin{cases} a, &amp; x \ge 0 \\ -b, &amp; x &lt; 0 \end{cases}$$</w:t></w:r></w:p>'
+            r'<w:p><w:r><w:t>$$J = \int_0^\infty x^{\top} \mathcal{C} dt$$</w:t></w:r></w:p>'
+        )
+        path = _make_docx(body)
+        try:
+            with mock.patch("docx2mathtype.fallback_omml._load_mml2omml_xsl", return_value=None):
+                rep = offline.offline_convert(path, font_size=10.0, omml_font_size=10.0)
+            self.assertEqual(rep["omml_converted"], 5)
+
+            with zipfile.ZipFile(path) as z:
+                doc_xml = z.read("word/document.xml").decode("utf-8")
+                mtefs = [
+                    mt_prefs.extract_mtef_from_ole(z.read(f"word/embeddings/oleObject{i}.bin"))
+                    for i in range(1, 6)
+                ]
+
+            # 1. Proportional <v:shape>: inline $x$ is compact (not hardcoded 72.0pt x 36.0pt)
+            self.assertNotIn("width:72.0pt;height:36.0pt", doc_xml)
+            # Explicit omml_font_size=10.0 stamps w:sz="20" into mc:Fallback OMML
+            self.assertIn('w:sz w:val="20"', doc_xml)
+
+            # 2. Accents use MTEF EMBELL (0x06): \ddot{x} -> 02 01 83 78 00 06 00 03 00
+            m_acc = mtefs[1]
+            self.assertIn(bytes([0x02, 0x01, 3 + 128, ord("x"), 0x00, 0x06, 0x00, 3, 0x00]), m_acc)
+            # \ddot{\theta} with Symbol enc8 (0x71) + EMBELL emb2DOT (3)
+            self.assertIn(bytes([0x02, 0x05, 4 + 128, 0xB8, 0x03, 0x71, 0x06, 0x00, 3, 0x00]), m_acc)
+            # Minus sign U+2212 includes Symbol enc8 = 0x2D (no missing-glyph diamond)
+            self.assertIn(bytes([0x02, 0x04, 6 + 128, 0x12, 0x22, 0x2D]), m_acc)
+
+            # 3. 2x2 bmatrix uses tmBRACK (0x03, var=0x03) + MATRIX (0x05, 2x2) + expanding '['/']'
+            m_mat = mtefs[2]
+            self.assertIn(bytes([0x03, 0x00, 0x03, 0x03, 0x00]), m_mat)
+            self.assertIn(bytes([0x05, 0x00, 0x01, 0x01, 0x01, 2, 2, 0x00, 0x00]), m_mat)
+            self.assertIn(bytes([0x02, 0x00, 22 + 128, ord("["), 0x00]), m_mat)
+            self.assertIn(bytes([0x02, 0x00, 22 + 128, ord("]"), 0x00]), m_mat)
+            # Matrix cell '3' must be preserved (not dropped by <m:mc> bug)
+            self.assertIn(bytes([0x02, 0x00, 8 + 128, ord("3"), 0x00]), m_mat)
+
+            # 4. cases uses left-only tmBRACE (0x02, var=0x01) + left-aligned MATRIX (h_just=0) + >= (enc8 0xB3)
+            m_cases = mtefs[3]
+            self.assertIn(bytes([0x03, 0x00, 0x02, 0x01, 0x00]), m_cases)
+            self.assertIn(bytes([0x05, 0x00, 0x01, 0x00, 0x01, 2, 2, 0x00, 0x00]), m_cases)
+            self.assertIn(bytes([0x02, 0x04, 6 + 128, 0x65, 0x22, 0xB3]), m_cases)
+
+            # 5. Integral uses tmINTEG (0x0F, var=0x31 = tvINT_1|LOWER|UPPER) + ∞ (enc8 0xA5) + \mathcal{C} preserved
+            m_int = mtefs[4]
+            self.assertIn(bytes([0x03, 0x00, 0x0F, 0x31, 0x00]), m_int)
+            self.assertIn(bytes([0x02, 0x04, 6 + 128, 0x1E, 0x22, 0xA5]), m_int)
+            self.assertIn(bytes([0x02, 0x00, 3 + 128, ord("C"), 0x00]), m_int)
+        finally:
+            os.remove(path)
 
 
 if __name__ == "__main__":
