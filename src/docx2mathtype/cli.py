@@ -14,6 +14,7 @@ from . import (
     doctor,
     fallback_omml,
     fix_numbering,
+    mt_prefs,
     offline,
     omml2tex,
     postprocess,
@@ -46,6 +47,7 @@ def _run_ps_convert(
     chunk_size: int = 50,
     resume: bool = False,
     skip_cjk: bool = False,
+    update_fields: bool = False,
 ) -> dict:
     ps = _find_powershell()
     cmd = [
@@ -70,6 +72,8 @@ def _run_ps_convert(
         cmd.append("-Resume")
     if skip_cjk:
         cmd.append("-SkipCjk")
+    if update_fields:
+        cmd.append("-UpdateFields")
 
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     last_json = None
@@ -114,8 +118,13 @@ def _convert_tables_word_mode(
     steps: dict,
     *,
     skip_cjk: bool = False,
-) -> int:
-    """Convert table formulas in Word mode. Returns count of skipped CJK table formulas."""
+    offline_font_size: float | None = 12.0,
+    omit_explicit_size: bool = False,
+) -> tuple[int, bool]:
+    """Convert table formulas in Word mode.
+
+    Returns ``(skipped_cjk_count, ran_offline)``.
+    """
     if table_mode == "transplant":
         tb_rep = table_transplant.transplant_table_formulas(
             out_abs,
@@ -125,19 +134,54 @@ def _convert_tables_word_mode(
             skip_cjk=skip_cjk,
         )
         steps["table_transplant"] = tb_rep
+        ran_offline = False
         if tb_rep.get("failed", 0) > 0:
-            steps["offline_tables"] = offline.offline_convert(out_abs)
-        return tb_rep.get("skipped_cjk", 0)
+            steps["offline_tables"] = offline.offline_convert(
+                out_abs,
+                font_size=offline_font_size,
+                omit_explicit_size=omit_explicit_size,
+            )
+            ran_offline = True
+        return tb_rep.get("skipped_cjk", 0), ran_offline
     else:
-        steps["offline_tables"] = offline.offline_convert(out_abs)
-        return 0
+        steps["offline_tables"] = offline.offline_convert(
+            out_abs,
+            font_size=offline_font_size,
+            omit_explicit_size=omit_explicit_size,
+        )
+        return 0, True
 
 
-def _handle_skipped_cjk_word_mode(out_abs: str, nested_cjk: str, steps: dict) -> None:
+def _handle_skipped_cjk_word_mode(
+    out_abs: str,
+    nested_cjk: str,
+    steps: dict,
+    *,
+    offline_font_size: float | None = 12.0,
+    omit_explicit_size: bool = False,
+) -> bool:
+    """Handle CJK formulas skipped by Word TeXToggle. Returns True if offline ran."""
     if nested_cjk == "offline":
-        steps["nested_cjk_offline"] = offline.offline_convert(out_abs)
+        steps["nested_cjk_offline"] = offline.offline_convert(
+            out_abs,
+            font_size=offline_font_size,
+            omit_explicit_size=omit_explicit_size,
+        )
+        return True
     elif nested_cjk == "omml":
         steps["nested_cjk_omml"] = fallback_omml.fallback(out_abs, include_tables=True)
+    return False
+
+
+def _extract_full_pt_from_eqp(eqp_path: str) -> float | None:
+    try:
+        cp = mt_prefs.parse_eqp(mt_prefs.load_eqp_file(eqp_path))
+        raw = cp.get("Sizes", "Full", fallback="").strip()
+        if raw.lower().endswith("pt"):
+            return float(raw[:-2].strip())
+    except Exception:
+        pass
+    return None
 
 
 def run_pipeline(
@@ -148,11 +192,16 @@ def run_pipeline(
     chapters: bool = False,
     number_style: str = "dash",
     auto_number: bool = False,
+    link_refs: bool = False,
+    update_fields: bool = False,
     renumber_chapter: int = 0,
     strip_numbering: bool = False,
     tables: bool = True,
     table_mode: str = "transplant",
     nested_cjk: str = "offline",
+    split_display_cjk: bool = False,
+    eqp_path: str | None = None,
+    font_size: float | None = None,
     keep_line_spacing: bool = False,
     fallback_on_fail: bool = False,
     chunk_size: int = 50,
@@ -175,10 +224,18 @@ def run_pipeline(
         raise ValueError(f"Unsupported --number-style {number_style!r}; expected 'dash' or 'dot'")
     if auto_number and not chapters:
         raise ValueError("--auto-number requires --chapters")
+    if link_refs and not chapters:
+        raise ValueError("--link-refs requires --chapters")
     if table_mode not in ("transplant", "offline"):
         raise ValueError(f"Unsupported --table-mode {table_mode!r}; expected 'transplant' or 'offline'")
     if nested_cjk not in ("offline", "omml", "mathtype"):
         raise ValueError(f"Unsupported --nested-cjk {nested_cjk!r}; expected 'offline', 'omml', or 'mathtype'")
+    if eqp_path is not None:
+        eqp_path = os.path.abspath(eqp_path)
+        if not os.path.isfile(eqp_path):
+            raise ValueError(f"--eqp file not found: {eqp_path}")
+    if font_size is not None and not (4.0 <= font_size <= 72.0):
+        raise ValueError(f"--font-size must be between 4 and 72 pt, got {font_size}")
 
     is_offline = use_offline or (sys.platform != "win32")
     if is_offline and resume:
@@ -196,7 +253,14 @@ def run_pipeline(
 
     xml = read_docx_items(in_abs)["word/document.xml"].decode("utf-8")
     omath_body, _ = validate.count_omath_outside_fallback(xml)
+    has_doc_prefs, doc_prefs_text = mt_prefs.extract_docx_mt_prefs(in_abs)
     skip_cjk_in_word = (not is_offline) and (nested_cjk != "mathtype")
+    has_mt6 = (not is_offline) and (mt_prefs.find_mt6_dll() is not None)
+    effective_offline_size = font_size
+    if effective_offline_size is None and eqp_path:
+        effective_offline_size = _extract_full_pt_from_eqp(eqp_path)
+    if effective_offline_size is None:
+        effective_offline_size = 12.0
 
     report: dict = {
         "input": in_abs,
@@ -206,6 +270,7 @@ def run_pipeline(
     }
 
     skipped_cjk_count = 0
+    ran_offline_in_word = False
     if resume:
         report["steps"]["resume"] = {"progress_doc": progress_doc}
         ps_rep = _run_ps_convert(
@@ -220,11 +285,25 @@ def run_pipeline(
         report["steps"]["convert"] = ps_rep
         skipped_cjk_count += ps_rep.get("skipped_cjk", 0)
         if tables and ps_rep.get("skipped_in_table", 0) > 0:
-            skipped_cjk_count += _convert_tables_word_mode(
-                out_abs, table_mode, chunk_size, report["steps"], skip_cjk=skip_cjk_in_word
+            tbl_sk, tbl_off = _convert_tables_word_mode(
+                out_abs,
+                table_mode,
+                chunk_size,
+                report["steps"],
+                skip_cjk=skip_cjk_in_word,
+                offline_font_size=effective_offline_size,
+                omit_explicit_size=has_mt6,
             )
+            skipped_cjk_count += tbl_sk
+            ran_offline_in_word |= tbl_off
         if skipped_cjk_count > 0:
-            _handle_skipped_cjk_word_mode(out_abs, nested_cjk, report["steps"])
+            ran_offline_in_word |= _handle_skipped_cjk_word_mode(
+                out_abs,
+                nested_cjk,
+                report["steps"],
+                offline_font_size=effective_offline_size,
+                omit_explicit_size=has_mt6,
+            )
         if fallback_on_fail and ps_rep.get("failed", 0) > 0:
             report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
     else:
@@ -236,11 +315,15 @@ def run_pipeline(
             else:
                 shutil.copy2(in_abs, stage)
 
-            report["steps"]["sanitize"] = sanitize_latex.sanitize(stage)
+            report["steps"]["sanitize"] = sanitize_latex.sanitize(
+                stage, split_display_cjk=split_display_cjk
+            )
 
             if is_offline:
                 shutil.copy2(stage, out_abs)
-                report["steps"]["offline"] = offline.offline_convert(out_abs)
+                report["steps"]["offline"] = offline.offline_convert(
+                    out_abs, font_size=effective_offline_size
+                )
             else:
                 ps_rep = _run_ps_convert(
                     stage,
@@ -254,15 +337,50 @@ def run_pipeline(
                 report["steps"]["convert"] = ps_rep
                 skipped_cjk_count += ps_rep.get("skipped_cjk", 0)
                 if tables and ps_rep.get("skipped_in_table", 0) > 0:
-                    skipped_cjk_count += _convert_tables_word_mode(
-                        out_abs, table_mode, chunk_size, report["steps"], skip_cjk=skip_cjk_in_word
+                    tbl_sk, tbl_off = _convert_tables_word_mode(
+                        out_abs,
+                        table_mode,
+                        chunk_size,
+                        report["steps"],
+                        skip_cjk=skip_cjk_in_word,
+                        offline_font_size=effective_offline_size,
+                        omit_explicit_size=has_mt6,
                     )
+                    skipped_cjk_count += tbl_sk
+                    ran_offline_in_word |= tbl_off
                 if skipped_cjk_count > 0:
-                    _handle_skipped_cjk_word_mode(out_abs, nested_cjk, report["steps"])
+                    ran_offline_in_word |= _handle_skipped_cjk_word_mode(
+                        out_abs,
+                        nested_cjk,
+                        report["steps"],
+                        offline_font_size=effective_offline_size,
+                        omit_explicit_size=has_mt6,
+                    )
                 if fallback_on_fail and ps_rep.get("failed", 0) > 0:
                     report["steps"]["fallback"] = fallback_omml.fallback(out_abs)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Apply MathType 7 preferences (--eqp / --font-size / inherited doc prefs) or upgrade
+    # preview-less offline/nested-CJK OLEs with crisp vector WMF previews via MT6.dll.
+    if not is_offline and has_mt6:
+        if eqp_path is not None or font_size is not None:
+            report["steps"]["format_equations"] = mt_prefs.format_docx_equations(
+                out_abs,
+                eqp_path=eqp_path,
+                font_size=font_size,
+                save_doc_prefs=True,
+            )
+        elif has_doc_prefs and doc_prefs_text:
+            report["steps"]["format_equations"] = mt_prefs.format_docx_equations(
+                out_abs,
+                prefs_text=doc_prefs_text,
+            )
+        elif ran_offline_in_word:
+            report["steps"]["format_equations"] = mt_prefs.format_docx_equations(
+                out_abs,
+                only_missing_previews=True,
+            )
 
     if renumber_chapter > 0 and not is_offline:
         items = read_docx_items(out_abs)
@@ -291,9 +409,21 @@ def run_pipeline(
     elif not keep_line_spacing:
         report["steps"]["line_spacing"] = fix_numbering.fix_exact_line_spacing(out_abs)
 
+    need_word_field_update = update_fields
     if chapters:
-        report["steps"]["renumber_chapters"] = renumber_chapters.renumber(
-            out_abs, style=number_style, auto_number=auto_number
+        rc_rep = renumber_chapters.renumber(
+            out_abs,
+            style=number_style,
+            auto_number=auto_number,
+            link_refs=link_refs,
+        )
+        report["steps"]["renumber_chapters"] = rc_rep
+        if rc_rep.get("ref_fields_updated", 0) > 0 or rc_rep.get("linked_refs_created", 0) > 0:
+            need_word_field_update = True
+
+    if need_word_field_update and not is_offline:
+        report["steps"]["update_fields"] = _run_ps_convert(
+            out_abs, out_abs, update_fields=True
         )
 
     if run_validate:
@@ -325,9 +455,14 @@ def _build_parser() -> argparse.ArgumentParser:
     num_group.add_argument("--strip-numbering", action="store_true", help="Strip display equation numbers")
     c.add_argument("--number-style", choices=("dash", "dot"), default="dash", help="Chapter separator: dash (2-1) or dot (2.1)")
     c.add_argument("--auto-number", action="store_true", help="With --chapters, also number unnumbered display equations")
+    c.add_argument("--link-refs", action="store_true", help="With --chapters, wrap equation numbers in Word bookmarks and convert matched text refs to clickable Word REF fields")
+    c.add_argument("--update-fields", action="store_true", help="In Word mode, refresh all Word REF/SEQ fields via Word COM after conversion")
     c.add_argument("--no-tables", action="store_true", help="Skip converting table-cell formulas")
     c.add_argument("--table-mode", choices=("transplant", "offline"), default="transplant", help="Word-mode table strategy: real MathType transplant (default) or offline fallback")
-    c.add_argument("--nested-cjk", choices=("offline", "omml", "mathtype"), default="offline", help="Word-mode handling for nested CJK formulas (e.g. P_{\\text{总}}, cases): offline MathType OLE (default, zero mojibake), Word OMML, or force MathType TeXToggle")
+    c.add_argument("--nested-cjk", choices=("offline", "omml", "mathtype"), default="offline", help="Word-mode handling for CJK formulas (e.g. P_{\\text{总}}, cases, display CJK): offline MathType OLE + MT6.dll Songti preview (default, zero mojibake), Word OMML, or force MathType TeXToggle")
+    c.add_argument("--split-display-cjk", action="store_true", help="Demote display equations with top-level \\text{中文} to inline prose + math")
+    c.add_argument("--eqp", default=None, help="Path to a MathType .eqp preference file to format all equations uniformly")
+    c.add_argument("--font-size", type=float, default=None, help="Target equation full font size in pt (e.g. 10.5 or 12; works in both Word and offline mode)")
     c.add_argument("--keep-line-spacing", action="store_true", help="Do not relax lineRule='exact' on equation paragraphs")
     c.add_argument("--fallback", action="store_true", help="Fallback failed formulas to Word OMML")
     c.add_argument("--chunk-size", type=int, default=50, help="Snapshot interval in Word mode")
@@ -380,11 +515,16 @@ def main(argv: list[str] | None = None) -> None:
                 chapters=args.chapters,
                 number_style=args.number_style,
                 auto_number=args.auto_number,
+                link_refs=args.link_refs,
+                update_fields=args.update_fields,
                 renumber_chapter=args.renumber_chapter,
                 strip_numbering=args.strip_numbering,
                 tables=not args.no_tables,
                 table_mode=args.table_mode,
                 nested_cjk=args.nested_cjk,
+                split_display_cjk=args.split_display_cjk,
+                eqp_path=args.eqp,
+                font_size=args.font_size,
                 keep_line_spacing=args.keep_line_spacing,
                 fallback_on_fail=args.fallback,
                 chunk_size=args.chunk_size,

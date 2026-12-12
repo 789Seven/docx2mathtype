@@ -186,6 +186,99 @@ class TestRenumberChapters(unittest.TestCase):
         finally:
             os.remove(path)
 
+    def test_native_ref_and_gotobutton_fields_preserve_bookmarks_and_sync_cached_text(self):
+        from docx2mathtype.validate import cross_reference_report
+
+        body = (
+            _heading("第2章 模型")
+            + '<w:p><w:r><w:tab/></w:r><w:r><w:object/></w:r><w:r><w:tab/></w:r>'
+            + '<w:bookmarkStart w:id="10" w:name="EQ_ONE"/>'
+            + '<w:r><w:t>(1)</w:t></w:r>'
+            + '<w:bookmarkEnd w:id="10"/></w:p>'
+            + '<w:p><w:r><w:t>简单域见式 </w:t></w:r>'
+            + '<w:fldSimple w:instr=" REF EQ_ONE \\h "><w:r><w:t>(1)</w:t></w:r></w:fldSimple>'
+            + '<w:r><w:t>，复杂域见式 </w:t></w:r>'
+            + '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            + '<w:r><w:instrText xml:space="preserve"> REF EQ_ONE \\h </w:instrText></w:r>'
+            + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            + '<w:r><w:t>(1)</w:t></w:r>'
+            + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+            + '<w:r><w:t>，MathType 引用 </w:t></w:r>'
+            + '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            + '<w:r><w:instrText xml:space="preserve"> GOTOBUTTON EQ_ONE </w:instrText></w:r>'
+            + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            + '<w:r><w:t>(1)</w:t></w:r>'
+            + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+            + '<w:r><w:t>。</w:t></w:r></w:p>'
+        )
+        path = _write(body)
+        try:
+            rep = renumber(path, style="dash")
+            self.assertEqual(rep["numbers"], ["2-1"])
+            self.assertEqual(rep["ref_fields_updated"], 3)
+            self.assertEqual(rep["references_updated"], 0)  # native fields protected from double rewrite
+            xml = zipfile.ZipFile(path).read("word/document.xml").decode("utf-8")
+            self.assertIn('w:name="EQ_ONE"', xml)
+            self.assertEqual(xml.count("(2-1)"), 4)  # 1 eq + 3 synced native fields
+            xref = cross_reference_report(xml)
+            self.assertEqual(xref["broken"], 0)
+            self.assertEqual(xref["resolved"], 2)
+            self.assertEqual(xref["gotobutton"], 1)
+        finally:
+            os.remove(path)
+
+    def test_link_refs_creates_bookmarks_and_word_ref_fields(self):
+        from docx2mathtype.validate import cross_reference_report
+
+        body = (
+            _heading("第3章 验证")
+            + _eq(1)
+            + _eq(2)
+            + '<w:p><w:r><w:t>结合式 (1) 与式 (2) 推导结果。</w:t></w:r></w:p>'
+        )
+        path = _write(body)
+        try:
+            rep = renumber(path, style="dash", link_refs=True)
+            self.assertEqual(rep["numbers"], ["3-1", "3-2"])
+            self.assertEqual(rep["bookmarks_created"], 2)
+            self.assertEqual(rep["linked_refs_created"], 2)
+            xml = zipfile.ZipFile(path).read("word/document.xml").decode("utf-8")
+            self.assertIn("_docx2mt_eq_3_1", xml)
+            self.assertIn("_docx2mt_eq_3_2", xml)
+            self.assertIn("REF _docx2mt_eq_3_1 \\h", xml)
+            self.assertIn("REF _docx2mt_eq_3_2 \\h", xml)
+            xref = cross_reference_report(xml)
+            self.assertEqual(xref["word_ref_fields"], 2)
+            self.assertEqual(xref["resolved"], 2)
+            self.assertEqual(xref["broken"], 0)
+        finally:
+            os.remove(path)
+
+    def test_bookmark_wrapping_whole_equation_para_is_tightened_to_number_only(self):
+        # Bookmark starts BEFORE the MathType object and tab -> must tighten around (2-1) only
+        body = (
+            _heading("第2章 测试")
+            + '<w:p><w:bookmarkStart w:id="5" w:name="EQ_WHOLE"/>'
+            + '<w:r><w:tab/></w:r><w:r><w:object/></w:r><w:r><w:tab/></w:r>'
+            + '<w:r><w:t>(1)</w:t></w:r><w:bookmarkEnd w:id="5"/></w:p>'
+        )
+        path = _write(body)
+        try:
+            rep = renumber(path, style="dash")
+            self.assertEqual(rep["numbers"], ["2-1"])
+            root = etree.fromstring(zipfile.ZipFile(path).read("word/document.xml"))
+            p = root.findall(f".//{{{W}}}p")[1]
+            kids = list(p)
+            tags = [etree.QName(c).localname for c in kids]
+            bs_i = tags.index("bookmarkStart")
+            be_i = tags.index("bookmarkEnd")
+            between = kids[bs_i + 1:be_i]
+            # Only the (2-1) run should remain inside EQ_WHOLE (no object, no tab)
+            self.assertEqual(len(between), 1)
+            self.assertEqual("".join(between[0].itertext()), "(2-1)")
+        finally:
+            os.remove(path)
+
 
 if __name__ == "__main__":
     unittest.main()

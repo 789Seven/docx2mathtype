@@ -378,6 +378,74 @@ def detect_unsupported_latex(formula: str) -> list[dict]:
     return found
 
 
+_BOLD_ACCENT_RE = re.compile(r"\\(widehat|widetilde|hat|tilde|bar|vec|ddot|dot)\s*\{")
+_BOLD_INNER_RE = re.compile(r"^\\(boldsymbol|mathbf|bm)\s*\{")
+_SINGLE_SYM_RE = re.compile(r"^(?:\\[A-Za-z]+|[A-Za-z0-9])$")
+
+
+def _find_matching_brace(s: str, open_idx: int) -> int:
+    """Return index of matching ``}`` for ``s[open_idx] == '{'``, or -1."""
+    depth = 0
+    i = open_idx
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def normalize_bold_accents(formula: str) -> tuple[str, int]:
+    """Swap ``\\accent{\\boldsymbol{X}}`` -> ``\\boldsymbol{\\accent{X}}`` (and
+    ``\\mathbf``) because MathType 7 ``TeXToggle`` silently drops ``\\hat`` /
+    ``\\tilde`` (and misplaces ``\\bar``/``\\dot``/``\\vec``) when wrapping
+    ``\\boldsymbol`` or ``\\mathbf``."""
+    out: list[str] = []
+    pos = 0
+    total = 0
+    n = len(formula)
+    while pos < n:
+        m = _BOLD_ACCENT_RE.search(formula, pos)
+        if not m:
+            out.append(formula[pos:])
+            break
+        open_idx = m.end() - 1
+        close_idx = _find_matching_brace(formula, open_idx)
+        if close_idx < 0:
+            out.append(formula[pos:m.end()])
+            pos = m.end()
+            continue
+        inner = formula[open_idx + 1:close_idx].strip()
+        bm = _BOLD_INNER_RE.match(inner)
+        if bm:
+            inner_open = bm.end() - 1
+            inner_close = _find_matching_brace(inner, inner_open)
+            if inner_close == len(inner) - 1:
+                accent = m.group(1)
+                bold_cmd = bm.group(1)
+                arg = inner[inner_open + 1:inner_close].strip()
+                if accent == "widehat" and _SINGLE_SYM_RE.match(arg):
+                    accent = "hat"
+                elif accent == "widetilde" and _SINGLE_SYM_RE.match(arg):
+                    accent = "tilde"
+                out.append(formula[pos:m.start()])
+                out.append(rf"\{bold_cmd}{{\{accent}{{{arg}}}}}")
+                total += 1
+                pos = close_idx + 1
+                continue
+        out.append(formula[pos:m.end()])
+        pos = m.end()
+    return "".join(out), total
+
+
 def normalize_macros(formula: str) -> tuple[str, int]:
     """Rewrite common LLM macros that trigger MathType red error text."""
     total = 0
@@ -453,13 +521,17 @@ def _find_top_level_cjk_spans(inner: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def split_cjk_formulas(text: str) -> tuple[str, int]:
-    """Move top-level ``\\text{中文}`` out of formulas in original reading order.
+def split_cjk_formulas(text: str, *, split_display: bool = False) -> tuple[str, int]:
+    """Move top-level ``\\text{中文}`` out of inline formulas in original reading order.
 
-    Display formulas are demoted to inline so the Chinese text and the
-    remaining formula segments stay on one line.  Nested CJK inside braces
-    (e.g. ``P_{\\text{总}}``, ``\\frac{\\text{输出}}{\\text{输入}}``) or
-    environments (e.g. ``cases``) is preserved intact.
+    Display formulas (``$$...$$`` / ``\\[...\\]``) that contain real math
+    alongside top-level ``\\text{中文}`` (e.g. ``$$\\text{效率} = P_1/P_2$$``)
+    are kept intact by default so they remain centered display equations and
+    route through the non-mojibake ``--nested-cjk`` path.  Pass
+    ``split_display=True`` to demote them to inline.  CJK-only display formulas
+    with no math tokens are still unwrapped to plain text.  Nested CJK inside
+    braces (e.g. ``P_{\\text{总}}``, ``\\frac{\\text{输出}}{\\text{输入}}``) or
+    environments (e.g. ``cases``) is always preserved intact.
     """
     n = 0
 
@@ -495,6 +567,10 @@ def split_cjk_formulas(text: str) -> tuple[str, int]:
             )
             if frag:
                 tokens.append(("math", frag))
+
+        has_math = any(kind == "math" for kind, _ in tokens)
+        if display and not split_display and has_math:
+            return m.group(0)
 
         n += 1
         if not tokens:
@@ -668,15 +744,15 @@ def _wrap_bare_envs(p, text: str) -> int:
     return n
 
 
-def sanitize(docx: str) -> dict:
+def sanitize(docx: str, *, split_display_cjk: bool = False) -> dict:
     items = read_docx_items(docx)
     style_meta = collect_style_metadata(items)
     root = etree.fromstring(items["word/document.xml"])
 
     counts: dict[str, int] = {}
-    cjk_moved = mid_replaced = cjk_skipped_in_env = cjk_nested_preserved = cjk_only_formula = 0
+    cjk_moved = mid_replaced = cjk_skipped_in_env = cjk_nested_preserved = cjk_display_preserved = cjk_only_formula = 0
     bare_env_wrapped = paren_inline_normalized = 0
-    unicode_normalized = macros_normalized = code_paragraphs_skipped = 0
+    unicode_normalized = macros_normalized = bold_accents_normalized = code_paragraphs_skipped = 0
     unsupported: list[dict] = []
     warnings: list[str] = []
 
@@ -737,13 +813,16 @@ def sanitize(docx: str) -> dict:
             updated, n_mac = normalize_macros(updated)
             macros_normalized += n_mac
 
+            updated, n_ba = normalize_bold_accents(updated)
+            bold_accents_normalized += n_ba
+
             updated, n_uni = normalize_unicode_math(updated)
             unicode_normalized += n_uni
 
             updated, n_mid = normalize_mid(updated)
             mid_replaced += n_mid
 
-            updated, n_cjk = split_cjk_formulas(updated)
+            updated, n_cjk = split_cjk_formulas(updated, split_display=split_display_cjk)
             cjk_moved += n_cjk
             if n_cjk > 0 and is_display and "$" not in updated and "\\[" not in updated:
                 cjk_only_formula += 1
@@ -751,11 +830,13 @@ def sanitize(docx: str) -> dict:
                     f"display formula became plain text after removing CJK (check orphan number): {updated[:60]}"
                 )
             else:
-                # Check if nested CJK remains inside any formula segment
+                # Check if CJK remains inside any formula segment (nested or preserved display)
                 for fm in FORMULA_RE.finditer(updated):
                     seg_inner = fm.group(1) or fm.group(2) or fm.group(3) or fm.group(4) or ""
                     if CJK_CHAR_RE.search(seg_inner):
                         cjk_nested_preserved += 1
+                        if is_display and _find_top_level_cjk_spans(seg_inner):
+                            cjk_display_preserved += 1
                         if _has_cjk_inside_env(seg_inner):
                             cjk_skipped_in_env += 1
                         break
@@ -800,12 +881,14 @@ def sanitize(docx: str) -> dict:
         "cjk_out_of_formula": cjk_moved,
         "cjk_skipped_in_env": cjk_skipped_in_env,
         "cjk_nested_preserved": cjk_nested_preserved,
+        "cjk_display_preserved": cjk_display_preserved,
         "cjk_only_formula": cjk_only_formula,
         "multiline_bare_env_merged": multiline_bare_env_merged,
         "bare_env_wrapped": bare_env_wrapped,
         "paren_inline_normalized": paren_inline_normalized,
         "unicode_normalized": unicode_normalized,
         "macros_normalized": macros_normalized,
+        "bold_accents_normalized": bold_accents_normalized,
         "mid_normalized": mid_replaced,
         "code_paragraphs_skipped": code_paragraphs_skipped,
         "unsupported_latex": unsupported,
@@ -818,6 +901,7 @@ def sanitize(docx: str) -> dict:
             + multiline_bare_env_merged
             + unicode_normalized
             + macros_normalized
+            + bold_accents_normalized
         ),
     }
 
@@ -825,9 +909,11 @@ def sanitize(docx: str) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("docx")
+    ap.add_argument("--split-display-cjk", action="store_true",
+                    help="demote display formulas with top-level CJK to inline")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
-    print(json.dumps(sanitize(args.docx), ensure_ascii=False))
+    print(json.dumps(sanitize(args.docx, split_display_cjk=args.split_display_cjk), ensure_ascii=False))
 
 
 if __name__ == "__main__":

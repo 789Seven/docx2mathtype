@@ -23,7 +23,7 @@ Operate on an existing .docx. Do not rebuild the document from Markdown.
 ```bash
 docx2mt doctor --json
 docx2mt convert in.docx --dry-run --json
-docx2mt convert in.docx -o out.docx [--chapters [--number-style dash|dot] [--auto-number]] [--table-mode transplant|offline] [--nested-cjk offline|omml|mathtype] [--offline] [--pdf out.pdf]
+docx2mt convert in.docx -o out.docx [--chapters [--number-style dash|dot] [--auto-number] [--link-refs]] [--eqp style.eqp] [--font-size 12] [--table-mode transplant|offline] [--nested-cjk offline|omml|mathtype] [--offline] [--pdf out.pdf]
 ```
 
 Run `docx2mt doctor --json` first to verify Word/offline readiness, and
@@ -83,7 +83,7 @@ powershell -ExecutionPolicy Bypass -File src\docx2mathtype\convert.ps1 `
 Expected: `{"ok":true, "converted":N, "failed":0}`. The script:
 - refuses to run if Word is already open;
 - converts `$$...$$` / `\[...\]` first, then `$...$`;
-- retries a failed inline formula once as a display equation;
+- retries a failed inline formula wrapped in braces (`${tex}$`, fixing plain ASCII identifiers like `$ij$` or `$RPVS$`), then once as a display equation;
 - kills only the Word instance it started.
 
 Long documents: `-ChunkSize 50` saves a snapshot every 50 paragraphs; if the
@@ -106,12 +106,7 @@ python -m docx2mathtype.offline in.docx
 python -m docx2mathtype.validate in.docx --json
 ```
 
-Pure Python: LaTeX text → OMML → MathType OLE (`omml-converter`), ProgID
-normalized to `Equation.DSMT4`. Table-cell formulas are converted too.
-Quality: fractions/matrices/cases render correctly, but the equation size is
-fixed at 10 pt (slightly smaller than body text) and sum/integral limits may
-sit to the right of the symbol. Use as a degraded/CI path, prefer the Word
-path for final typesetting.
+Pure Python: LaTeX text → OMML → genuine `Equation.DSMT4` MathType OLE (`omml-converter` enhanced with `TF_TEXT_FE` CJK encoding, centered `tmSUM`/`tmPROD` limits, fixed `tmSUP` slot order, and configurable `--font-size`, default 12 pt). Table-cell formulas are converted too. In Word mode when `MT6.dll` is installed, offline/CJK equations are automatically upgraded with crisp Songti vector WMF previews matching `--eqp` / `--font-size`.
 
 ### 4a. Keep original numbering (default)
 

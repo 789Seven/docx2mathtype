@@ -7,7 +7,12 @@ import zipfile
 
 from lxml import etree
 
-from docx2mathtype.sanitize_latex import normalize_mid, sanitize, split_cjk_formulas
+from docx2mathtype.sanitize_latex import (
+    normalize_bold_accents,
+    normalize_mid,
+    sanitize,
+    split_cjk_formulas,
+)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -66,19 +71,50 @@ class TestSplitCjk(unittest.TestCase):
         self.assertEqual(text, r"电压 $=\frac{U}{I}$")
         self.assertEqual(n, 1)
 
-    def test_display_cjk_demoted_inline(self):
-        text, n = split_cjk_formulas(r"$$\text{电压}=\frac{U}{I}$$")
+    def test_display_cjk_preserved_by_default_and_optional_demote(self):
+        src = r"$$\text{电压}=\frac{U}{I}$$"
+        # Default: display equations with top-level CJK remain intact display math
+        self.assertEqual(split_cjk_formulas(src), (src, 0))
+        # Opt-in split_display=True demotes to inline
+        text, n = split_cjk_formulas(src, split_display=True)
         self.assertEqual(text, r"电压 $=\frac{U}{I}$")
         self.assertEqual(n, 1)
+        # CJK-only display formula (no math tokens) still unwraps to plain text
+        only_txt, n_only = split_cjk_formulas(r"$$\text{纯中文说明}$$")
+        self.assertEqual(only_txt, "纯中文说明")
+        self.assertEqual(n_only, 1)
 
     def test_formula_without_cjk_untouched(self):
         text = r"$E = mc^2$"
         self.assertEqual(split_cjk_formulas(text), (text, 0))
 
     def test_mid_formula_cjk_preserves_order(self):
-        text, n = split_cjk_formulas(r"$$x = 1, \quad \text{当且仅当} \quad y = 0$$")
-        self.assertEqual(text, "$x = 1,$ 当且仅当 $y = 0$")
-        self.assertEqual(n, 1)
+        # Inline mid-formula CJK moves out in reading order
+        text_in, n_in = split_cjk_formulas(r"$x = 1, \quad \text{当且仅当} \quad y = 0$")
+        self.assertEqual(text_in, "$x = 1,$ 当且仅当 $y = 0$")
+        self.assertEqual(n_in, 1)
+        # Display mid-formula CJK splits only when split_display=True
+        text_d, n_d = split_cjk_formulas(
+            r"$$x = 1, \quad \text{当且仅当} \quad y = 0$$", split_display=True
+        )
+        self.assertEqual(text_d, "$x = 1,$ 当且仅当 $y = 0$")
+        self.assertEqual(n_d, 1)
+
+    def test_bold_accent_normalization_fixes_mathtype7_dropped_hats(self):
+        cases = (
+            (r"\hat{\boldsymbol{\theta}}", r"\boldsymbol{\hat{\theta}}", 1),
+            (r"\widehat{\boldsymbol{\theta}}", r"\boldsymbol{\hat{\theta}}", 1),
+            (r"\tilde{\boldsymbol{x}}", r"\boldsymbol{\tilde{x}}", 1),
+            (r"\hat{\mathbf{w}}", r"\mathbf{\hat{w}}", 1),
+            (r"\bar{\boldsymbol{x}} + \vec{\boldsymbol{y}} + \dot{\boldsymbol{z}} + \ddot{\boldsymbol{q}}",
+             r"\boldsymbol{\bar{x}} + \boldsymbol{\vec{y}} + \boldsymbol{\dot{z}} + \boldsymbol{\ddot{q}}", 4),
+            # Multi-term argument must not be swapped
+            (r"\hat{\boldsymbol{a} + \boldsymbol{b}}", r"\hat{\boldsymbol{a} + \boldsymbol{b}}", 0),
+        )
+        for src, expected, count in cases:
+            out, n = normalize_bold_accents(src)
+            self.assertEqual(out, expected)
+            self.assertEqual(n, count)
 
     def test_only_cjk_becomes_plain_text(self):
         text, n = split_cjk_formulas(r"$\text{仅中文}$")

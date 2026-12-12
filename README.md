@@ -17,11 +17,11 @@
 - **双路径执行**：
   - **Word 路径（Windows + Word + MathType 7）**：正文直接调用 `MTCommand_TeXToggle` 真排版；表格公式默认经临时正文文档真渲染后移植回表格单元格（带 WMF 预览与基线偏移，`--table-mode transplant`）；支持分块快照与 `--resume` 续跑。
   - **离线路径（纯 Python，跨平台）**：无需 Word / MathType / Office XSL，支持 Linux / macOS / CI，支持增量重跑不重复嵌套。
-- **LaTeX 自动预处理**：归一化 `\(...\)`、`\bm` → `\mathbf`、`\operatorname` → `\mathrm`、`\mid` → `|`、公式内 Unicode 符号（`℃`/`°`/`≤`/`×`/希腊字母）；`aligned`/`align`/`split`/`flalign`/`eqnarray` 自动转三列对齐 `array{rcl}`（等号/关系符竖直对齐），`gather`/`multline` 转 `array{c}`/`array{l}`；按大括号/环境深度精准处理 `\text{中文}`（顶层移出、内嵌保真不拆坏）；预检不支持宏包。
-- **多章节与附录编号**：支持保留原编号、去编号、单章 MathType 域编号，以及 TOC 安全的幂等按章编号（`(2-1)` / `(2.1)` / 附录 `(A-1)`、`--auto-number`），同步更新正文与表格中的单引及范围引用（`式 (1)-(3)`、`方程 (2)`、`Eqs. (1) and (2)`）。
-- **排版保护与全量校验**：自动放松含公式段落的固定行距（`exact` → `atLeast` 防截断），Word 模式下含内嵌中文的公式默认自动经防乱码路径转为真 MathType OLE（`--nested-cjk offline|omml|mathtype`）；按 ProgID 精确计数，解码 WMF/EMF/PNG 预览图拦截红字假阳性（`red_error_objects`）与文本字体中文乱码（`suspected_mojibake_objects`），并盘点文本框、页眉页脚、脚注/尾注与交叉引用断链。
+- **LaTeX 自动预处理**：归一化 `\(...\)`、`\bm` → `\mathbf`、`\operatorname` → `\mathrm`、`\mid` → `|`、公式内 Unicode 符号（`℃`/`°`/`≤`/`×`/希腊字母），自动重写 `\hat{\boldsymbol{\theta}}` 等粗体加饰顺序以防 MathType 7 吞掉顶饰；`aligned`/`align`/`split`/`flalign`/`eqnarray` 自动转三列对齐 `array{rcl}`（等号/关系符竖直对齐），`gather`/`multline` 转 `array{c}`/`array{l}`；按大括号/环境深度精准处理 `\text{中文}`（行内顶层移出、独立中文公式与内嵌中文保真不拆坏）；预检不支持宏包。
+- **统一字号/样式、多章节编号与交叉引用**：支持 `--eqp style.eqp` 与 `--font-size 12` 统一全文档公式字号/字体（Word 模式经 `MT6.dll` 批量重排并刷新 WMF 预览，表格供体自动继承原文档 `MTPreferences`，离线模式同步改写 MTEF 字号与居中求和上下限）；支持 TOC 安全的幂等按章编号（`(2-1)` / `(2.1)` / 附录 `(A-1)`、`--auto-number`），同步更新正文/表格纯文本引用与已有 Word `REF` / `GOTOBUTTON` 域（可选 `--link-refs` 自动生成书签与可点击 `REF` 域并经 Word 刷新）。
+- **排版保护与全量校验**：自动放松含公式段落的固定行距（`exact` → `atLeast` 防截断），Word 模式下含中文公式默认自动经防乱码路径转为真 `Equation.DSMT4` OLE + `宋体` 矢量 WMF 预览（`--nested-cjk offline|omml|mathtype`）；按 ProgID 精确计数，解码 WMF/EMF/PNG 预览图拦截红字假阳性（`red_error_objects`）与文本字体中文乱码（`suspected_mojibake_objects`），并盘点文本框、页眉页脚、脚注/尾注与交叉引用断链。
 
-> **不适用**：图片/扫描版公式（需 OCR）、PPTX、或要求自动重建 MathType 原生交叉引用域的场景。
+> **不适用**：图片/扫描版公式（需 OCR）或 PPTX。
 
 ## 安装与环境
 
@@ -44,17 +44,17 @@ docx2mt convert in.docx --dry-run
 # 2) 标准 Word + MathType 转换（OMML 预处理 + 正文与表格真排版 + 修编号/行距 + 校验）
 docx2mt convert in.docx -o out.docx
 
-# 3) 复杂报告：按章编号 (2.1) / 附录 (A.1) + 无编号显示式自动编号 + 导出 PDF 目检
-docx2mt convert in.docx -o out.docx --chapters --number-style dot --auto-number --pdf out.pdf
+# 3) 复杂报告：按章编号 (2.1) / 附录 (A.1) + 自动补号 + 统一 12pt 字号 + 可点击 REF 域 + PDF 目检
+docx2mt convert in.docx -o out.docx --chapters --number-style dot --auto-number --font-size 12 --link-refs --pdf out.pdf
 
-# 4) 纯 Python 离线模式（Linux / macOS / CI）
-docx2mt convert in.docx -o out.docx --offline --chapters
+# 4) 纯 Python 离线模式（Linux / macOS / CI，支持 --font-size）
+docx2mt convert in.docx -o out.docx --offline --chapters --font-size 12
 
 # 5) 长文档中断续跑（默认每 50 段保存进度快照）
 docx2mt convert in.docx -o out.docx --chunk-size 50 --resume
 ```
 
-> 常用参数约束：`--chapters`、`--renumber-chapter N`、`--strip-numbering` 三者互斥；`--auto-number` 需搭配 `--chapters`；Word 模式表格可用 `--table-mode offline` 回退纯 Python；`--keep-line-spacing` 可关闭固定行距放松。
+> 常用参数约束：`--chapters`、`--renumber-chapter N`、`--strip-numbering` 三者互斥；`--auto-number`/`--link-refs` 需搭配 `--chapters`；可用 `--eqp style.eqp` 或 `--font-size 10.5` 统一公式字号；Word 模式表格可用 `--table-mode offline` 回退纯 Python；`--keep-line-spacing` 可关闭固定行距放松。
 
 <details>
 <summary>分步子命令（如需精细控制每一步）</summary>
@@ -68,15 +68,15 @@ docx2mt convert in.docx -o out.docx --chunk-size 50 --resume
 
 | 路径 | 依赖 | 表格公式 | 排版质量与预览 |
 |---|---|---|---|
-| **Word 路径**（默认） | Windows + Word + MathType 7 | 默认真渲染移植（`transplant`），失败项自动离线兜底 | 完整排版 + WMF 预览图（支持红字校验） |
-| **离线路径**（`--offline`） | 纯 Python（≥ 3.12） | 纯 Python 直接转换 | 结构正确、字号固定 10pt、无预览图（保留 `mc:Fallback`） |
+| **Word 路径**（默认） | Windows + Word + MathType 7 | 默认真渲染移植（`transplant`，继承原文档偏好），失败项自动离线兜底 | 完整排版 + 矢量 WMF 预览 + `--eqp`/`--font-size` 统一字号 |
+| **离线路径**（`--offline`） | 纯 Python（≥ 3.12） | 纯 Python 直接转换 | 真 `Equation.DSMT4` CLSID、居中求和上下限、可配 `--font-size`（默认 12pt）、保留 `mc:Fallback` |
 
 | 类别 | 支持情况 | 说明 |
 |---|---|---|
-| 常规数学结构、矩阵、`cases`、`array`、顶饰、`\mathbf`/`\mathcal`/`\mathrm` | ✅ 支持 | 离线模式下部分求和/积分上下限可能偏右侧 |
+| 常规数学结构、矩阵、`cases`、`array`、顶饰、`\mathbf`/`\mathcal`/`\mathrm` | ✅ 支持 | 自动重写 `\hat{\boldsymbol{\theta}}` → `\boldsymbol{\hat{\theta}}` 防 MathType 7 丢尖帽；离线模式已支持居中 `\sum`/`\prod` 上下限 |
 | `\(...\)`、Unicode 符号（`℃`/`°`/`≤`/`×`/希腊字母）、`\bm`、`\operatorname`、`\mid` | ✅ 自动规范 | `sanitize_latex` 自动改写，跳过代码块与货币 `$` |
 | `aligned`/`split`/`gather`/`align`/`multline`/`eqnarray`/`flalign`、`subequations` | ✅ 自动对齐 | 关系符自动拆三列 `array{rcl}` 保持等号/不等号竖直对齐，`gather`/`multline` 转 `array{c}`/`array{l}`；裸环境与跨段裸环境自动补 `$$...$$` 与 `\\` |
-| `\text{中文}`、`\label`/`\nonumber`/`\notag` | ✅ 分层处理 | 顶层中文按语序移出公式；内嵌中文（下标 `P_{\text{总}}`、分式、`cases` 条件）自动保真且默认经 `--nested-cjk offline` 防 TeXToggle 乱码；非视觉标签剥离 |
+| `\text{中文}`、`\label`/`\nonumber`/`\notag` | ✅ 分层处理 | 行内顶层中文按语序移出；独立中文公式（`$$\text{效率}=\dots$$`）与内嵌中文（下标 `P_{\text{总}}`、分式、`cases`）默认完整保真并经 `MT6.dll` 生成无乱码 `宋体` WMF 预览；非视觉标签剥离 |
 | `\ce{}`、`\SI{}`、`\newcommand`、`\def`、`\tag{}`、`alignat` | ❌ 不支持 | 预检 `unsupported_latex` 告警；强转红字由 `validate` 的 `red_error_objects` 拦截 |
 
 ## 实测示例
@@ -90,7 +90,7 @@ docx2mt convert in.docx -o out.docx --chunk-size 50 --resume
 
 ## 已知限制与对比
 
-- **限制**：Word 路径仅限 Windows 且转换期间须关闭 Word；`aligned` 经 `array{rcl}` 转换后关系符竖直对齐，但左右两列在 MathType TeXToggle 中仍按列居中；离线/防乱码回退对象字号固定 10pt；文本框、页眉页脚与脚注/尾注中的公式仅在 `dry-run`/`validate` 中告警提示，不自动转换；已有 Word `REF`/MathType 引用域不自动重建（转换后建议 `Ctrl+A → F9` 刷新）。
+- **限制**：Word 路径仅限 Windows 且转换期间须关闭 Word；`aligned` 经 `array{rcl}` 转换后关系符竖直对齐，但左右两列在 MathType TeXToggle 中仍按列居中；文本框、页眉页脚与脚注/尾注中的公式仅在 `dry-run`/`validate` 中告警提示，不自动转换；纯离线模式（无 `MT6.dll`）生成的对象不带静态 WMF 预览图（在 Word 中保留 `mc:Fallback` 正常显示）。
 - **与同类方案对比**：相比 MathType 菜单 *Convert Equations*（GUI 逐篇点选、长文档易卡死），本工具可批处理、分块续跑并做红字/结构校验；相比 Pandoc 等 Markdown 工具链，本工具直接原地修改存量 `.docx`；相比生成旧式 Equation 3.0 且依赖 LibreOffice/XeLaTeX 的同名工具，本项目产出 `Equation.DSMT4`（MathType 7），提供 Word 高质量路径 + 纯 Python 离线路径。
 
 ## 更多文档与许可

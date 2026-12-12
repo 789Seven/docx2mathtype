@@ -34,6 +34,7 @@ from typing import Callable
 
 from lxml import etree
 
+from . import mt_prefs
 from .io_utils import (
     FORMULA_RE,
     O_NS,
@@ -543,6 +544,7 @@ def transplant_table_formulas(
         donor_in = os.path.join(tmp_dir, "donor_in.docx")
         donor_out = os.path.join(tmp_dir, "donor_out.docx")
         build_donor_docx(formulas, donor_in)
+        inherited_prefs = mt_prefs.copy_docx_mt_prefs(target_docx, donor_in)
         render_rep = render_fn(donor_in, donor_out)
         if not os.path.isfile(donor_out):
             return {
@@ -552,9 +554,11 @@ def transplant_table_formulas(
                 "skipped_cjk": skipped_cjk_total,
                 "ole_files_copied": 0,
                 "media_files_copied": 0,
+                "inherited_doc_prefs": inherited_prefs,
                 "render_report": render_rep,
             }
         rep = transplant_from_donor(target_docx, donor_out, skip_cjk=skip_cjk)
+        rep["inherited_doc_prefs"] = inherited_prefs
         rep["render_report"] = render_rep
         return rep
     finally:

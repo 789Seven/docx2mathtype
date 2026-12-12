@@ -76,6 +76,9 @@ class TestCliPipeline(unittest.TestCase):
                 ["convert", src, "-o", dst, "--offline", "--resume"],
                 ["convert", src, "-o", dst, "--resume"],
                 ["convert", src, "-o", dst, "--auto-number"],
+                ["convert", src, "-o", dst, "--link-refs"],
+                ["convert", src, "-o", dst, "--font-size", "2"],
+                ["convert", src, "-o", dst, "--eqp", "nonexistent_style.eqp"],
             ):
                 with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as ctx:

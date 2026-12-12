@@ -23,6 +23,7 @@ param(
     [switch]$Resume,
     [switch]$IncludeTables,
     [switch]$SkipCjk,
+    [switch]$UpdateFields,
     [string]$ProgressPath = ""
 )
 
@@ -404,15 +405,62 @@ function Convert-Paragraph([int]$pi) {
 }
 
 try {
-    $running = Get-Process WINWORD -ErrorAction SilentlyContinue
-    if ($running) {
-        throw "Microsoft Word is running (PID $($running.Id -join ',')). Close all Word windows first."
+    for ($wait = 0; $wait -lt 12; $wait++) {
+        $running = @(Get-Process WINWORD -ErrorAction SilentlyContinue)
+        if ($running.Count -eq 0) { break }
+        $visible = @($running | Where-Object { -not [string]::IsNullOrWhiteSpace($_.MainWindowTitle) })
+        if ($visible.Count -gt 0 -or $wait -eq 11) {
+            throw "Microsoft Word is running (PID $($running.Id -join ',')). Close all Word windows first."
+        }
+        Start-Sleep -Milliseconds 500
     }
     if (-not (Test-Path -LiteralPath $InputPath)) { throw "input not found: $InputPath" }
 
     $word = New-Object -ComObject Word.Application
     $word.Visible = $false
     $word.DisplayAlerts = 0
+
+    if ($UpdateFields) {
+        $samePath = [string]::Equals($InputPath, $OutputPath, [System.StringComparison]::OrdinalIgnoreCase)
+        $doc = $word.Documents.Open($InputPath, $false, (-not $samePath))
+        $nFields = 0
+        # Update only non-EMBED fields (skip wdFieldEmbed = 58 so MathType OLE objects are never disturbed)
+        foreach ($sr in $doc.StoryRanges) {
+            $cur = $sr
+            while ($null -ne $cur) {
+                try {
+                    foreach ($fld in $cur.Fields) {
+                        if ([int]$fld.Type -ne 58) {
+                            try {
+                                $null = $fld.Update()
+                                $nFields += 1
+                            } catch {}
+                        }
+                    }
+                } catch {}
+                $cur = $cur.NextStoryRange
+            }
+        }
+        if ($samePath) {
+            $doc.Save()
+        } else {
+            $doc.SaveAs2($OutputPath, 16)
+        }
+        $doc.Close(0)
+        $doc = $null
+        $payload = [ordered]@{
+            ok             = $true
+            action         = 'update_fields'
+            input          = $InputPath
+            output         = $OutputPath
+            fields_updated = $nFields
+            message        = 'done'
+            warnings       = @($warnings)
+            errors         = @($errors)
+        }
+        Write-Output ($payload | ConvertTo-Json -Depth 3 -Compress)
+        exit 0
+    }
 
     if ($Resume) {
         if (-not (Test-Path -LiteralPath $progressDoc) -or -not (Test-Path -LiteralPath $progressJson)) {

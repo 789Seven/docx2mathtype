@@ -4,7 +4,19 @@ All notable changes to `docx2mathtype` are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Uniform equation formatting & preferences (`mt_prefs.py`, `cli.py`, `table_transplant.py`)**:
+  - New `--eqp <file.eqp>` and `--font-size <pt>` flags on `docx2mt convert` (plus `--font-size` on `offline.py`) to format all equations uniformly across body, tables, and CJK formulas.
+  - Windows `MT6.dll` bridge (`format_docx_equations`) re-formats MathType OLE MTEF binaries, regenerates vector WMF previews (injecting `META_SETWINDOWORG`/`META_SETWINDOWEXT` for Word compatibility), updates `<v:shape>`/`dxaOrig`/`dyaOrig` and `<w:position>` baseline offsets, and writes genuine 4-stream `Equation.DSMT4` CFB binaries (never blocked `Equation.3`).
+  - Table-transplant donor `.docx` automatically inherits document-level `docProps/custom.xml` (`MTPreferences`).
+- **Display CJK preservation (`sanitize_latex.py`)**: display equations with top-level Chinese nouns (e.g. `$$\text{效率} = \dots$$`) now stay intact centered display equations by default (`cjk_display_preserved`) instead of demoting to inline prose (`--split-display-cjk` opts into legacy demotion); in Word mode they render via `MT6.dll` with crisp 宋体 vector WMF previews and zero mojibake.
+- **Native Word `REF` / `GOTOBUTTON` cross-reference sync & `--link-refs` (`renumber_chapters.py`, `fix_numbering.py`, `convert.ps1`, `cli.py`)**:
+  - Preserves and tightens existing bookmarks around equation numbers (excluding tabs/objects), automatically updates cached display text of existing `fldSimple`/`fldChar` `REF` and `GOTOBUTTON` fields (`ref_fields_updated`), and runs Word COM field refresh (`convert.ps1 -UpdateFields`, skipping `wdFieldEmbed=58`).
+  - New `--link-refs` flag (with `--chapters`) wraps equation numbers in Word bookmarks and converts matched plain-text references into clickable Word `REF` fields.
+
 ### Fixed
+- **Bold + accent MathType 7 workaround (`sanitize_latex.py`)**: rewrites `\hat{\boldsymbol{\theta}}`, `\widehat{\boldsymbol{\theta}}`, `\tilde{\boldsymbol{x}}`, `\hat{\mathbf{w}}`, `\bar`/`\vec`/`\dot`/`\ddot` wrapping `\boldsymbol`/`\mathbf` into `\boldsymbol{\hat{\theta}}` / `\mathbf{\hat{w}}` (`bold_accents_normalized`) so MathType 7 never drops accents.
+- **Enhanced offline MTEF v5 encoding (`offline.py`)**: encodes CJK chars with MTEF `TF_TEXT_FE=12` (Songti instead of `MT Extra` garbage), emits true centered MTEF v5 big-operator templates (`tmSUM`/`tmPROD`/`tmINTEG`), fixes upstream `omml-converter` `tmSUP` reversed slot order and missing `FULL` size reset after `subscript`/`superscript`/`subsuperscript`, supports configurable `--font-size` (default `12.0` pt), and wraps OLE binaries with genuine `Equation.DSMT4` CLSID.
 - **OMML → LaTeX Microsoft `OMML2MML.XSL` bug workarounds (`omml2tex.py`)**:
   - Pre-convert `<m:sty m:val="b"|"bi"/>` and `<m:scr>` runs to true Unicode Mathematical Alphanumeric codepoints before XSLT so `OMML2MML.XSL` under `libxslt` never drops or garbles bold/bold-italic variables (e.g. `w` → empty, `W` → `𝐬𝐭`).
   - Flatten multi-`<m:e>` `<m:d>` delimiters into a single `<m:e>` with explicit separator runs before XSLT so `OMML2MML.XSL` never replaces true separators (`,`, `−`, `≤`, `>`, `‖`, `+`) with `|`.

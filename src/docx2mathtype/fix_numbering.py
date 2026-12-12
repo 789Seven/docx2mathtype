@@ -269,17 +269,38 @@ def _ensure_tabs_root(root) -> dict:
         _drop_leading_tabs(target, keep=0)
         tabs_collapsed += collapse_duplicate_tabs(p, target)
 
-        prev = target.getprevious()
+        # If a bookmarkStart wraps a pure-tab run before target, move the tab run
+        # outside the bookmarkStart so Word REF fields never pull a leading tab.
+        prev_el = target.getprevious()
+        if prev_el is not None and _is_pure_tab_run(prev_el):
+            b_prev = prev_el.getprevious()
+            while b_prev is not None and b_prev.tag == f"{{{W}}}bookmarkStart":
+                b_prev.addprevious(prev_el)
+                b_prev = prev_el.getprevious()
+
+        # Walk back past any bookmarkStart wrapping the number so the inserted tab
+        # stays OUTSIDE the bookmark (preventing Word REF fields from pulling a tab).
+        anchor = target
+        while (
+            anchor.getprevious() is not None
+            and anchor.getprevious().tag == f"{{{W}}}bookmarkStart"
+        ):
+            anchor = anchor.getprevious()
+        prev = anchor.getprevious()
         has_tab = prev is not None and _is_pure_tab_run(prev)
         if not has_tab:
             tabrun = etree.Element(f"{{{W}}}r")
             etree.SubElement(tabrun, f"{{{W}}}tab")
-            target.addprevious(tabrun)
+            anchor.addprevious(tabrun)
             tabs_added += 1
 
         first = None
         for child in p:
-            if child.tag != f"{{{W}}}pPr":
+            if child.tag not in (
+                f"{{{W}}}pPr",
+                f"{{{W}}}bookmarkStart",
+                f"{{{W}}}bookmarkEnd",
+            ):
                 first = child
                 break
         if first is not None:
