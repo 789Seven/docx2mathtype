@@ -44,7 +44,7 @@ python -m docx2mathtype.validate out.docx --json
 - `src/docx2mathtype/table_transplant.py` — Word-mode table-cell donor render and MathType OLE + WMF transplant.
 - `src/docx2mathtype/offline.py` — pure-Python LaTeX/OMML -> MathType OLE path; supports table cells and incremental re-runs without Office XSL.
 - `src/docx2mathtype/omml2tex.py` — OMML -> LaTeX text (with pure-Python fallback).
-- `src/docx2mathtype/sanitize_latex.py` — `\(...\)` / Unicode / `\bm` / `\operatorname` normalization, multi-line env -> matrix, CJK moved out, `\mid` -> `|`, code-block protection, unsupported LaTeX preflight.
+- `src/docx2mathtype/sanitize_latex.py` — `\(...\)` / Unicode / `\bm` / `\operatorname` normalization, multi-line env -> aligned `array{rcl/c/l}`, depth-aware CJK handling (top-level moved out, nested preserved), `\mid` -> `|`, code-block protection, unsupported LaTeX preflight.
 - `src/docx2mathtype/fix_numbering.py` — merge split numbers, rebuild right-aligned tabs from section width, relax `lineRule="exact"` -> `atLeast` on equation paragraphs.
 - `src/docx2mathtype/renumber_chapters.py` — TOC-safe idempotent chapter/appendix numbering (`(2-1)` / `(2.1)` / `(A-1)`) with `--auto-number` and body/table range-reference sync.
 - `src/docx2mathtype/validate.py` — XML validation, cross-reference checks, WMF/EMF/PNG red error detection (`red_error_objects`), exact spacing, and textbox/header/footer/notes inventory.
@@ -54,7 +54,8 @@ python -m docx2mathtype.validate out.docx --json
 
 - The Word path is Windows-only; Word must be closed during conversion.
 - The Word path skips table cells; fill them with the offline path.
-- `aligned` / `split` / `gather` / `align` / `multline` become `matrix`; alignment semantics are lost.
+- `aligned` / `split` / `align` / `flalign` / `eqnarray` become `array{rcl}` (relation operators align vertically; left/right columns remain centered in MathType TeXToggle), and `gather` / `multline` become `array{c}` / `array{l}`.
+- Nested CJK formulas (`P_{\text{总}}`, `\frac{\text{输出}}{\text{输入}}`, `cases` with Chinese) default to `--nested-cjk offline` in Word mode to avoid MathType TeXToggle mojibake.
 - Unsupported packages/macros (`\ce{}`, `\SI{}`, `\newcommand`, `\def`, `\tag{}`, `alignat`, `eqnarray`) are flagged in preflight and caught via `red_error_objects`.
 - Offline formulas use a fixed 10 pt size and may place sum/integral limits to the right.
 

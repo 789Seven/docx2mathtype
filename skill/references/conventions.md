@@ -18,10 +18,10 @@ Supported by MathType TeXToggle:
 - Font commands (`\mathbf`, `\mathcal`, `\mathrm`, `\boldsymbol`), `\mid` (normalized to `|`).
 
 Automatically degraded by `sanitize_latex`:
-- `aligned` / `split` / `gather` / `align` / `multline` / `eqnarray` / `flalign` (and `*` variants) → `matrix` (alignment semantics lost); `equation` / `displaymath` / `subequations` wrappers unwrapped.
+- `aligned` / `split` / `align` / `flalign` (and `*` variants) → `\begin{array}{rcl}` with relation operators (`=`, `\le`, `\ge`, etc.) split into their own column so operators align vertically in both MathType 7 and offline mode; `eqnarray` → `array{rcl}`, `gather` → `array{c}`, `multline` → `array{l}`; `equation` / `displaymath` / `subequations` wrappers unwrapped.
 - `\(...\)` → `$...$`, `\bm{}` → `\mathbf{}`, `\operatorname[*]{}` → `\mathrm{}`, and common Unicode math/unit symbols (`℃`, `°`, `≤`, `×`, Greek letters) outside `\text{}` → standard LaTeX.
 - `\label{...}`, `\nonumber`, `\notag` → stripped.
-- `\text{中文}` → moved out of formulas in original reading order (skipped inside `\begin{...}` environments; CJK-only display formulas emit `cjk_only_formula` warning).
+- Top-level `\text{中文}` → moved out of formulas in original reading order; nested CJK (subscripts like `P_{\text{总}}`, fractions, `cases` conditions) is preserved intact (`cjk_nested_preserved`) and routed automatically in Word mode via `--nested-cjk offline` (zero mojibake; `--nested-cjk omml|mathtype` optional).
 
 Unsupported (flagged by `sanitize_latex` `unsupported_latex` and caught by `validate` `red_error_objects`):
 - `\ce{}` (`mhchem`), `\SI{}` / `\si{}` / `\num{}` (`siunitx`), `\newcommand`, `\def`, `\tag{}`, `alignat`.

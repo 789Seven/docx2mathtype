@@ -23,7 +23,7 @@ Operate on an existing .docx. Do not rebuild the document from Markdown.
 ```bash
 docx2mt doctor --json
 docx2mt convert in.docx --dry-run --json
-docx2mt convert in.docx -o out.docx [--chapters [--number-style dash|dot] [--auto-number]] [--table-mode transplant|offline] [--offline] [--pdf out.pdf]
+docx2mt convert in.docx -o out.docx [--chapters [--number-style dash|dot] [--auto-number]] [--table-mode transplant|offline] [--nested-cjk offline|omml|mathtype] [--offline] [--pdf out.pdf]
 ```
 
 Run `docx2mt doctor --json` first to verify Word/offline readiness, and
@@ -41,15 +41,18 @@ fine-grained control.
 python -m docx2mathtype.sanitize_latex stage1.docx --json
 ```
 
-Rewrites `aligned` / `split` / `gather` / `align` / `multline` / `eqnarray` /
-`flalign` (and `*` variants) to `matrix` (alignment is lost but the formula
-renders), unwraps `equation` / `displaymath` / `subequations`, normalizes
-`\(...\)` inline math to `$...$`, rewrites `\bm{}` → `\mathbf{}`,
-`\operatorname[*]{}` → `\mathrm{}`, and Unicode math/unit symbols (`℃`, `°`,
-`≤`, `×`, Greek letters) outside `\text{}`, strips `\label{...}` / `\nonumber`
-/ `\notag` and `%` comments in merged multi-paragraph bare environments, wraps
-bare display environments (`bare_env_wrapped` / `multiline_bare_env_merged`),
-moves Chinese `\text{中文}` out of formulas in reading order, skips code-styled
+Rewrites `aligned` / `split` / `align` / `flalign` / `eqnarray` (and `*`
+variants) to 3-column aligned `\begin{array}{rcl}` (keeping `=`/`\le`/`\ge`
+vertically aligned), `gather` → `array{c}`, `multline` → `array{l}`, unwraps
+`equation` / `displaymath` / `subequations`, normalizes `\(...\)` inline math
+to `$...$`, rewrites `\bm{}` → `\mathbf{}`, `\operatorname[*]{}` → `\mathrm{}`,
+and Unicode math/unit symbols (`℃`, `°`, `≤`, `×`, Greek letters) outside
+`\text{}`, strips `\label{...}` / `\nonumber` / `\notag` and `%` comments in
+merged multi-paragraph bare environments, wraps bare display environments
+(`bare_env_wrapped` / `multiline_bare_env_merged`), moves top-level Chinese
+`\text{中文}` out in reading order while preserving nested CJK (`P_{\text{总}}`,
+fractions, `cases`) intact (`cjk_nested_preserved`, auto-routed in Word mode via
+`--nested-cjk offline` to prevent TeXToggle mojibake), skips code-styled
 paragraphs (`code_paragraphs_skipped`), normalizes full-width `＄`, replaces
 `\mid` with `|`, and flags unsupported macros in `unsupported_latex`.
 
